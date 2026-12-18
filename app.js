@@ -1,5 +1,5 @@
 import { transaction } from './store.js';
-import { addSale, addReturn, paise, productForBarcode } from './register.js';
+import { addSale, paise, productForBarcode } from './register.js';
 import { createScanner } from './scanner.js';
 
 const byId = id => document.getElementById(id);
@@ -13,6 +13,112 @@ const bill = byId('bill');
 const cart = new Map();
 let state;
 let returnSaleId;
+let refundId;
+let role;
+let dashboardSales = [];
+let reportRequest = 0;
+let syncing = false;
+
+async function api(path, body) {
+  const options = body === undefined ? {} : {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  };
+  const response = await fetch('/api/' + path, options);
+  if (!response.headers.get('Content-Type')?.includes('application/json')) {
+    throw new Error('Start the POS with py server.py instead of the Python file server.');
+  }
+  const data = await response.json();
+  if (!response.ok) throw Object.assign(new Error(data.error), { status: response.status });
+  return data;
+}
+
+function selectView(view) {
+  for (const tab of document.querySelectorAll('nav button')) {
+    tab.setAttribute('aria-pressed', String(tab.dataset.view === view));
+    byId(tab.dataset.view).hidden = tab.dataset.view !== view;
+  }
+}
+
+function clearDashboard() {
+  reportRequest++;
+  dashboardSales = [];
+  byId('summary').replaceChildren();
+  byId('history').replaceChildren();
+  byId('export').disabled = true;
+}
+
+function setRole(next) {
+  role = next;
+  clearDashboard();
+  for (const id of ['receipt-dialog', 'return-dialog', 'scanner-dialog']) {
+    if (byId(id).open) byId(id).close();
+  }
+  byId('receipt').replaceChildren();
+  byId('return-lines').replaceChildren();
+  byId('login').hidden = !!role;
+  byId('register').hidden = !role;
+  byId('sign-out').hidden = !role;
+  byId('session-label').textContent = role === 'admin' ? 'Admin' : role === 'cashier' ? 'Cashier' : '';
+  document.querySelector('[data-view=sales]').hidden = role !== 'admin';
+  cart.clear();
+  bill.reset();
+  byId('confirm-payment').hidden = true;
+  selectView('checkout');
+  if (state) renderCheckout();
+}
+
+async function loadDashboard() {
+  if (role !== 'admin') return;
+  clearDashboard();
+  const request = reportRequest;
+  const day = byId('report-date').value;
+  if (!day) return;
+  try {
+    const sales = await api('sales?' + new URLSearchParams({ day }));
+    if (request !== reportRequest || role !== 'admin') return;
+    dashboardSales = sales;
+    renderSales();
+    byId('export').disabled = false;
+  } catch (error) {
+    if (request !== reportRequest) return;
+    if (error.status === 401 || error.status === 403) setRole(null);
+    throw error;
+  }
+}
+
+async function syncRegister() {
+  if (!role || !navigator.onLine || syncing) return;
+  syncing = true;
+  try {
+    const device = await transaction(data => { data.device ??= crypto.randomUUID(); });
+    for (const sale of device.pending ?? []) {
+      await api('sales', { ...sale, device: device.device });
+      await transaction(data => { data.pending = data.pending.filter(item => item.id !== sale.id); });
+    }
+    const restocks = await api('restocks?' + new URLSearchParams({ device: device.device }));
+    if (restocks.length) {
+      await transaction(data => {
+        data.appliedRestocks ??= [];
+        for (const entry of restocks) {
+          if (data.appliedRestocks.includes(entry.id)) continue;
+          const products = entry.items.map(line => data.products.find(item => item.sku === line.sku));
+          if (products.some(product => !product)) continue;
+          for (const [index, line] of entry.items.entries()) products[index].stock += line.quantity;
+          data.appliedRestocks.push(entry.id);
+        }
+      });
+    }
+    updates.postMessage('changed');
+    await refresh();
+  } catch (error) {
+    if (error.status === 401) setRole(null);
+    byId('notice').textContent = error.message + ' Any unuploaded sales remain saved on this device.';
+  } finally {
+    syncing = false;
+  }
+}
 
 function element(tag, value, className) {
   const node = document.createElement(tag);
@@ -123,7 +229,7 @@ function renderStock() {
 }
 
 function entries() {
-  return state.sales.flatMap(sale => [
+  return dashboardSales.flatMap(sale => [
     { ...sale, type: 'Sale', reference: receiptNumber(sale) },
     ...sale.returns.map(refund => ({ ...refund, total: -refund.total, type: 'Return', reference: receiptNumber(sale), payment: sale.payment })),
   ]).filter(entry => date(entry.time) === byId('report-date').value)
@@ -142,13 +248,13 @@ function renderSales() {
   byId('history').replaceChildren(...daily.map(entry => {
     const row = element('article', undefined, 'row');
     row.append(element('strong', entry.type + ' · ' + money(entry.total)), element('small', entry.reference + ' · ' + entry.payment));
-    if (entry.type === 'Sale') row.append(button('Receipt', () => receipt(entry)));
+    if (entry.type === 'Sale') row.append(button('Receipt', () => receipt(entry, true)));
     return row;
   }));
   if (!daily.length) byId('history').append(element('p', 'No transactions on this date.'));
 }
 
-function receipt(sale) {
+function receipt(sale, allowReturn = false) {
   const panel = byId('receipt');
   panel.replaceChildren(element('h2', 'The Slow Life Co.'), element('p', 'Stall payment receipt · ' + date(sale.time)), element('small', receiptNumber(sale)));
   for (const item of sale.items) {
@@ -157,7 +263,7 @@ function receipt(sale) {
   panel.append(element('p', 'Discount ' + money(sale.discount)), element('strong', 'Paid ' + money(sale.total) + ' by ' + sale.payment));
   if (sale.returns.length) panel.append(element('p', 'Refunded ' + money(sale.returns.reduce((sum, refund) => sum + refund.total, 0))));
   panel.append(element('p', 'Payment receipt only. Tax invoice is issued separately if applicable.'));
-  if (sale.items.some(item => sale.returns.flatMap(refund => refund.items).filter(line => line.sku === item.sku).reduce((sum, line) => sum + line.quantity, 0) < item.quantity)) {
+  if (allowReturn && role === 'admin' && sale.items.some(item => sale.returns.flatMap(refund => refund.items).filter(line => line.sku === item.sku).reduce((sum, line) => sum + line.quantity, 0) < item.quantity)) {
     const action = button('Record a return', () => startReturn(sale));
     action.className = 'no-print';
     panel.append(action);
@@ -166,7 +272,9 @@ function receipt(sale) {
 }
 
 function startReturn(sale) {
+  if (role !== 'admin') return;
   returnSaleId = sale.id;
+  refundId = crypto.randomUUID();
   byId('receipt-dialog').close();
   byId('return-form').reset();
   byId('return-lines').replaceChildren(...sale.items.flatMap(item => {
@@ -190,7 +298,8 @@ async function refresh() {
   state = await transaction();
   renderCheckout();
   renderStock();
-  renderSales();
+  const pending = state.pending?.length ?? 0;
+  byId('sync-status').textContent = pending ? pending + ' sale(s) waiting to sync' : '';
 }
 async function update(change) {
   await transaction(change);
@@ -199,14 +308,30 @@ async function update(change) {
 }
 updates.onmessage = () => run(refresh);
 
-document.querySelectorAll('nav button').forEach(tab => {
-  tab.addEventListener('click', () => {
-    document.querySelectorAll('nav button').forEach(item => {
-      item.setAttribute('aria-pressed', String(item === tab));
-      byId(item.dataset.view).hidden = item !== tab;
-    });
+for (const tab of document.querySelectorAll('nav button')) {
+  tab.addEventListener('click', () => run(async () => {
+    const view = tab.dataset.view;
+    if (view === 'sales' && role !== 'admin') return;
+    selectView(view);
+    if (view === 'sales') await loadDashboard();
+    else clearDashboard();
+  }));
+}
+
+byId('login-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  run(async () => {
+    const data = await api('login', { role: form.elements.role.value, password: form.elements.password.value });
+    form.reset();
+    setRole(data.role);
+    await syncRegister();
   });
 });
+byId('sign-out').addEventListener('click', () => run(async () => {
+  await api('logout', {});
+  setRole(null);
+}));
 byId('search').addEventListener('input', renderCheckout);
 byId('search').addEventListener('keydown', event => {
   if (event.key !== 'Enter' || event.isComposing || event.repeat) return;
@@ -220,7 +345,7 @@ bill.elements.payment.addEventListener('change', () => {
 });
 bill.addEventListener('submit', event => {
   event.preventDefault();
-  if (bill.dataset.saving) return;
+  if (!role || bill.dataset.saving) return;
   bill.dataset.saving = 'true';
   run(async () => {
     try {
@@ -228,12 +353,18 @@ bill.addEventListener('submit', event => {
       const payment = bill.elements.payment.value;
       const discount = paise(bill.elements.discount.value);
       const confirmed = bill.elements.confirmed.checked;
-      await update(data => addSale(data, cart, discount, payment, confirmed, key));
+      let sale;
+      await update(data => {
+        data.pending ??= [];
+        addSale({ products: data.products, sales: data.pending }, cart, discount, payment, confirmed, key);
+        sale = data.pending[0];
+      });
       cart.clear();
       bill.reset();
       byId('confirm-payment').hidden = true;
       renderCheckout();
-      receipt(state.sales.find(sale => sale.id === key.id));
+      receipt(sale);
+      void syncRegister();
     } finally {
       delete bill.dataset.saving;
     }
@@ -261,14 +392,16 @@ byId('add-product').addEventListener('submit', event => {
 byId('return-form').addEventListener('submit', event => {
   event.preventDefault();
   const form = event.currentTarget;
-  if (form.dataset.saving) return;
+  if (role !== 'admin' || form.dataset.saving) return;
   form.dataset.saving = 'true';
   run(async () => {
     try {
-      const quantities = new Map(Array.from(form.querySelectorAll('[data-sku]'), input => [input.dataset.sku, Number(input.value)]));
-      await update(data => addReturn(data, returnSaleId, quantities, form.elements.restock.checked, identity()));
+      const quantities = Object.fromEntries(Array.from(form.querySelectorAll('[data-sku]'), input => [input.dataset.sku, Number(input.value)]));
+      await api('refunds', { id: refundId, saleId: returnSaleId, quantities, restock: form.elements.restock.checked });
       byId('return-dialog').close();
       byId('notice').textContent = 'Refund recorded.';
+      void run(loadDashboard);
+      void syncRegister();
     } catch (error) {
       let alert = byId('return-error');
       if (!alert) {
@@ -287,8 +420,10 @@ byId('cancel-return').addEventListener('click', () => byId('return-dialog').clos
 byId('return-dialog').addEventListener('close', () => byId('return-error')?.remove());
 byId('print').addEventListener('click', () => window.print());
 byId('report-date').value = date(Date.now());
-byId('report-date').addEventListener('change', renderSales);
+byId('report-date').addEventListener('change', () => run(loadDashboard));
+byId('refresh-sales').addEventListener('click', () => run(loadDashboard));
 byId('export').addEventListener('click', () => run(() => {
+  if (role !== 'admin' || byId('export').disabled) return;
   const rows = [['Date and time (UTC)', 'Transaction', 'Receipt', 'Type', 'Payment', 'Amount INR']];
   for (const entry of entries()) rows.push([entry.time, entry.id, entry.reference, entry.type, entry.payment, (entry.total / 100).toFixed(2)]);
   const csv = rows.map(row => row.map(value => '"' + String(value).replaceAll('"', '""') + '"').join(',')).join('\r\n');
@@ -300,10 +435,27 @@ byId('export').addEventListener('click', () => run(() => {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }));
 const network = () => { byId('network').textContent = navigator.onLine ? 'Online' : 'Offline'; };
-window.addEventListener('online', network);
-window.addEventListener('offline', network);
+window.addEventListener('online', () => {
+  network();
+  void syncRegister();
+  if (!byId('sales').hidden) void run(loadDashboard);
+});
+window.addEventListener('offline', () => {
+  network();
+  clearDashboard();
+  if (byId('return-dialog').open) byId('return-dialog').close();
+  if (byId('receipt-dialog').open) byId('receipt-dialog').close();
+  byId('receipt').replaceChildren();
+});
+setInterval(() => { void syncRegister(); }, 15000);
+setInterval(() => { if (!byId('sales').hidden && navigator.onLine) void run(loadDashboard); }, 15000);
 network();
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('./sw.js').catch(() => { byId('network').textContent = 'Offline cache unavailable'; });
 }
-await run(refresh);
+await run(async () => {
+  await refresh();
+  const session = await api('session');
+  setRole(session.role);
+  void syncRegister();
+});

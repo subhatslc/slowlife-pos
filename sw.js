@@ -1,4 +1,4 @@
-const cacheName = 'slowlife-pos-v2';
+const cacheName = 'slowlife-pos-v3';
 const assets = ['./', './index.html', './style.css', './app.js', './store.js', './register.js', './scanner.js'];
 const decoder = './node_modules/@zxing/library/umd/index.min.js';
 self.addEventListener('install', event => event.waitUntil((async () => {
@@ -6,6 +6,7 @@ self.addEventListener('install', event => event.waitUntil((async () => {
   await cache.addAll(assets);
   // Keep core billing available even when setup omitted the optional scanner dependency.
   await cache.add(decoder).catch(() => {});
+  await self.skipWaiting();
 })()));
 self.addEventListener('activate', event => event.waitUntil((async () => {
   for (const key of await caches.keys()) {
