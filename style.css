@@ -38,3 +38,7 @@ dialog form[method=dialog]{display:flex;justify-content:end;gap:.5rem;margin-top
 @media print{body>*{display:none!important}body>#receipt-dialog[open]{display:block!important;position:static;width:100%;border:0;margin:0;padding:0}#receipt-dialog form{display:none}}
 
 @media print{.no-print{display:none!important}}
+
+.search-tools{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.5rem}
+#scanner-dialog video{width:100%;max-height:50vh;object-fit:contain;background:#17251e;border-radius:8px}
+@media(max-width:380px){.search-tools{grid-template-columns:1fr}}

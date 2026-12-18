@@ -48,3 +48,14 @@ export function addReturn(state, saleId, quantities, restock, identity) {
   if (restock) for (const item of items) state.products.find(product => product.sku === item.sku).stock += item.quantity;
   sale.returns.push({ ...identity, items, restock, total: items.reduce((sum, item) => sum + item.amount, 0), sync: 'local' });
 }
+
+export function productForBarcode(products, input) {
+  const barcode = input.trim();
+  if (!barcode) return undefined;
+  const exact = products.find(item => item.barcode === barcode);
+  if (exact) return exact;
+  // A decoder can report a UPC-A as the equivalent EAN-13 with a leading zero.
+  if (/^\d{12}$/.test(barcode)) return products.find(item => item.barcode === '0' + barcode);
+  if (/^0\d{12}$/.test(barcode)) return products.find(item => item.barcode === barcode.slice(1));
+  return undefined;
+}

@@ -4,7 +4,9 @@ First milestone for a private POS. Start with a single device and sample data.
 
 ## Run locally
 
-From this directory, run `python3 -m http.server 8080 --bind 127.0.0.1` and open
+Run `npm ci` from this directory to install the camera decoder and enable the
+scanner on browsers without native barcode detection. For basic checkout the
+dependency is optional. Then run `python3 -m http.server 8080 --bind 127.0.0.1` and open
 `http://localhost:8080/`. Open the app online once so it can cache the register.
 Run the sales and returns checks with `npm test`.
 
@@ -17,6 +19,24 @@ The app stores sales and stock in browser IndexedDB on the device and origin whe
 they were entered. Clearing site data or changing device or domain leaves that
 copy behind. The daily CSV is a reconciliation export. Receipts are payment
 receipts and GST invoice generation remains outside this milestone.
+
+## Scan a barcode at checkout
+
+1. Save the barcode printed on the product under **Stall stock**. Include any leading zeros.
+2. On your phone, open the POS over HTTPS, choose **Scan barcode**, and allow camera access.
+3. Aim at one barcode. A match adds one unit and closes the camera. Tap **Scan barcode**
+   again to add another unit, up to the quantity available.
+4. Review the cart and total. Record payment and print the receipt from Checkout.
+
+The scanner supports EAN-13, EAN-8, UPC-A, UPC-E, Code 128 and Code 39.
+If the camera is unavailable, type the barcode into Search and press Enter or
+tap the matching item. The camera processing stays in the browser.
+
+A Python server bound to `127.0.0.1` is accessible on that computer only.
+A phone needs an HTTPS test site for camera permission. A plain HTTP address for
+the computer on Wi-Fi does not enable the phone camera. For an HTTPS deployment,
+include the installed decoder at `node_modules/@zxing/library/umd/index.min.js`
+alongside the app and use sample data until staff authentication is in place.
 
 ## Integration boundary
 

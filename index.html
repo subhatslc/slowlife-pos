@@ -24,7 +24,7 @@
     <div class="catalog">
       <h2>Products</h2>
       <label for="search">Search by name, SKU or barcode</label>
-      <input id="search" type="search" autocomplete="off">
+      <div class="search-tools"><input id="search" type="search" autocomplete="off"><button id="scan-barcode" type="button">Scan barcode</button></div>
       <div id="products" class="products"></div>
     </div>
     <form id="bill" class="panel">
@@ -61,6 +61,7 @@
     <div id="history"></div>
   </section>
 </main>
+<dialog id="scanner-dialog" aria-labelledby="scanner-title"><h2 id="scanner-title">Scan a barcode</h2><video playsinline muted hidden></video><p role="status"></p><button type="button">Close scanner</button></dialog>
 <dialog id="receipt-dialog"><div id="receipt"></div><form method="dialog"><button>Close</button><button type="button" id="print" class="primary">Print receipt</button></form></dialog>
 <dialog id="return-dialog"><form id="return-form" class="fields"><h2>Record return</h2><p>Issue the refund in your payment service before recording it here.</p><div id="return-lines"></div><label class="check"><input type="checkbox" name="restock"> Restock the returned units</label><button type="submit" class="primary">Record refund</button><button type="button" id="cancel-return">Cancel</button></form></dialog>
 </body>

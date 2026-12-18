@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { addSale, addReturn, paise } from './register.js';
+import { addSale, addReturn, paise, productForBarcode } from './register.js';
 
 const product = (sku, price) => ({ sku, name: sku, price, stock: 4 });
 const identity = id => ({ id, time: '2026-12-18T06:00:00Z' });
@@ -30,4 +30,14 @@ test('money parses precisely and rejects unsupported precision', () => {
   assert.equal(paise('0.29'), 29);
   assert.equal(paise('12.5'), 1250);
   assert.throws(() => paise('0.001'));
+});
+
+test('barcode matching preserves leading zeroes and supports UPC-A decoder normalization', () => {
+  const tea = { barcode: '036000291452', sku: 'tea' };
+  const oil = { barcode: '0036000291452', sku: 'oil' };
+  assert.equal(productForBarcode([tea, oil], '0036000291452'), oil);
+  assert.equal(productForBarcode([tea], '0036000291452'), tea);
+  assert.equal(productForBarcode([oil], '036000291452'), oil);
+  assert.equal(productForBarcode([tea], '36000291452'), undefined);
+  assert.equal(productForBarcode([{ barcode: '' }], ''), undefined);
 });

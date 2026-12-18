@@ -1,5 +1,6 @@
 import { transaction } from './store.js';
-import { addSale, addReturn, paise } from './register.js';
+import { addSale, addReturn, paise, productForBarcode } from './register.js';
+import { createScanner } from './scanner.js';
 
 const byId = id => document.getElementById(id);
 const currency = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' });
@@ -36,14 +37,29 @@ async function run(action) {
   }
 }
 
+function addToCart(item) {
+  const next = (cart.get(item.sku) ?? 0) + 1;
+  if (next > item.stock) throw new Error('No more stall stock is available for ' + item.name + '.');
+  cart.set(item.sku, next);
+  renderCheckout();
+  return next;
+}
+
+function addScannedBarcode(barcode) {
+  run(async () => {
+    state = await transaction();
+    const item = productForBarcode(state.products, barcode);
+    if (!item) throw new Error('Barcode ' + barcode + ' is missing from Stall stock.');
+    const quantity = addToCart(item);
+    byId('notice').textContent = item.name + ' added. Quantity in cart: ' + quantity + '.';
+  });
+}
+
 function renderCheckout() {
   const search = byId('search').value.trim().toLowerCase();
   const products = state.products.filter(item => [item.name, item.sku, item.barcode].some(value => value.toLowerCase().includes(search)));
   byId('products').replaceChildren(...products.map(item => {
-    const tile = button('', () => {
-      cart.set(item.sku, (cart.get(item.sku) ?? 0) + 1);
-      renderCheckout();
-    });
+    const tile = button('', () => addToCart(item));
     tile.className = 'product';
     tile.disabled = item.stock <= (cart.get(item.sku) ?? 0);
     tile.append(element('strong', item.name), element('small', item.sku + ' · ' + item.stock + ' in stock'), element('span', money(item.price)));
@@ -192,6 +208,11 @@ document.querySelectorAll('nav button').forEach(tab => {
   });
 });
 byId('search').addEventListener('input', renderCheckout);
+byId('search').addEventListener('keydown', event => {
+  if (event.key !== 'Enter' || event.isComposing || event.repeat) return;
+  if (productForBarcode(state.products, event.currentTarget.value)) addScannedBarcode(event.currentTarget.value);
+});
+byId('scan-barcode').addEventListener('click', createScanner(byId('scanner-dialog'), addScannedBarcode));
 bill.elements.discount.addEventListener('input', renderCheckout);
 bill.elements.payment.addEventListener('change', () => {
   byId('confirm-payment').hidden = bill.elements.payment.value === 'Cash';

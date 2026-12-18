@@ -2,5 +2,10 @@
   "name": "slowlife-pos",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node --test" }
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@zxing/library": "0.21.3"
+  }
 }
