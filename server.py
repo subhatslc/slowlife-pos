@@ -230,7 +230,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def login(self, body, old_token):
         role, password = body.get("role"), body.get("password")
-        require(role in ("admin", "cashier") and isinstance(password, str) and len(password) <= 256)
+        require(role in ("admin", "cashier") and isinstance(password, str))
         now = time.monotonic()
         with self.server.lock:
             attempts = [entry for entry in self.server.attempts.get(role, []) if entry > now - 60]
@@ -310,8 +310,8 @@ def main():
     cli.add_argument("--db", type=Path, default=Path.home() / ".slowlife-pos" / "ledger.sqlite3")
     args = cli.parse_args()
     passwords = {role: os.environ.get(f"POS_{role.upper()}_PASSWORD") or getpass.getpass(f"Set {role} password: ") for role in ("admin", "cashier")}
-    if len(set(passwords.values())) != 2 or any(not 12 <= len(value) <= 256 for value in passwords.values()):
-        cli.error("Use two different passwords, each at least 12 characters long and at most 256.")
+    if len(set(passwords.values())) != 2 or any(not value.strip() for value in passwords.values()):
+        cli.error("Enter a different, nonblank password for each role.")
     args.db.parent.mkdir(parents=True, exist_ok=True)
     with POSServer(args.port, Ledger(args.db), passwords) as server:
         print(f"Slow Life Co. POS is running at http://127.0.0.1:{args.port}", flush=True)

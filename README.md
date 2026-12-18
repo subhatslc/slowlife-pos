@@ -8,8 +8,8 @@ First milestone for a private POS. Start with a single device and sample data.
    installed decoder where native scanning is unavailable.
 2. Stop the old `py -m http.server` with Ctrl+C. Run `py server.py` instead.
    On macOS or Linux use `python3 server.py`.
-3. Enter separate admin and cashier passwords when prompted. Use at least
-   12 characters each. Passwords are not echoed. The server can also read
+3. Enter different, nonblank admin and cashier passwords when prompted.
+   Passwords are not echoed. The server can also read
    `POS_ADMIN_PASSWORD` and `POS_CASHIER_PASSWORD` from its environment.
 4. Open `http://127.0.0.1:8765/`. For phone access, point your protected HTTPS
    tunnel at port 8765 and keep the POS server running. Use the same running
