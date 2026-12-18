@@ -8,9 +8,11 @@ First milestone for a private POS. Start with a single device and sample data.
    installed decoder where native scanning is unavailable.
 2. Stop the old `py -m http.server` with Ctrl+C. Run `py server.py` instead.
    On macOS or Linux use `python3 server.py`.
-3. Enter different, nonblank admin and cashier passwords when prompted.
+3. On the first run with a new or previously unconfigured ledger, enter
+   different, nonblank admin and cashier passwords when prompted.
    Passwords are not echoed. The server can also read
-   `POS_ADMIN_PASSWORD` and `POS_CASHIER_PASSWORD` from its environment.
+   `POS_ADMIN_PASSWORD` and `POS_CASHIER_PASSWORD` from its environment
+   for this first setup.
 4. Open `http://127.0.0.1:8765/`. For phone access, point your protected HTTPS
    tunnel at port 8765 and keep the POS server running. Use the same running
    server on both devices. After an upgrade, close old POS tabs and reopen
@@ -20,6 +22,12 @@ Choose **Admin** at sign-in to see the **Admin dashboard**, daily payment
 totals, receipts, refunds and CSV export. Choose **Cashier** for checkout,
 camera scanning, and local stall stock. Cashier accounts cannot read sales
 history or submit refunds on the server.
+
+Admins can open **Password settings** to change either role's password.
+Enter the current admin password, select the role, and confirm the new password.
+The server saves salted password hashes in the ledger. Other sessions for the
+changed role must sign in again. Keep the SQLite file when restarting the server
+to retain your configured passwords.
 
 New sales are queued on the billing device and sent to the shared ledger.
 Keep the app open after reconnecting and sign in again if the session expired.

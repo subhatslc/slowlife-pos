@@ -47,3 +47,6 @@ dialog form[method=dialog]{display:flex;justify-content:end;gap:.5rem;margin-top
 #sign-out{color:var(--ink);font-size:.82rem}
 #register nav{margin-bottom:1.25rem}
 #report-date{min-width:9rem}
+
+.settings{max-width:32rem}
+#password-result{margin:0}

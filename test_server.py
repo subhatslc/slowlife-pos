@@ -7,16 +7,19 @@ from http.client import HTTPConnection
 from pathlib import Path
 from uuid import uuid4
 
-from server import INDIA, Ledger, POSServer
+from server import INDIA, Ledger, POSServer, verify_password
 
 
 class PermissionsTest(unittest.TestCase):
     def setUp(self):
         files = tempfile.TemporaryDirectory()
         self.addCleanup(files.cleanup)
-        self.server = POSServer(0, Ledger(Path(files.name) / "test.sqlite3"), {
+        self.database = Path(files.name) / "test.sqlite3"
+        ledger = Ledger(self.database)
+        ledger.save_passwords({
             "admin": "test-admin-pass", "cashier": "test-cashier-pass",
         })
+        self.server = POSServer(0, ledger)
         worker = threading.Thread(target=self.server.serve_forever, daemon=True)
         worker.start()
         self.addCleanup(self.server.server_close)
@@ -42,6 +45,24 @@ class PermissionsTest(unittest.TestCase):
         self.assertEqual((status, data), (200, {"role": role}))
         self.assertIn("HttpOnly", cookie)
         return cookie.split(";", 1)[0]
+
+    def test_only_admin_can_persist_password_changes(self):
+        admin = self.sign_in("admin")
+        cashier = self.sign_in("cashier")
+        body = {"role": "cashier", "currentPassword": "test-admin-pass", "newPassword": "c2"}
+        self.assertEqual(self.request("POST", "/api/passwords", body=body)[0], 401)
+        self.assertEqual(self.request("POST", "/api/passwords", cashier, body)[0], 403)
+        self.assertEqual(self.request("POST", "/api/passwords", admin, {**body, "currentPassword": "wrong"})[0], 400)
+        self.assertEqual(self.request("POST", "/api/passwords", admin, {**body, "newPassword": "test-admin-pass"})[0], 400)
+        self.assertEqual(self.request("POST", "/api/passwords", admin, body)[0], 200)
+        self.assertEqual(self.request("GET", "/api/session", cashier)[1], {"role": None})
+        self.assertEqual(self.request("GET", "/api/session", admin)[1], {"role": "admin"})
+        self.assertEqual(self.request("POST", "/api/login", body={"role": "cashier", "password": "test-cashier-pass"})[0], 401)
+        self.assertEqual(self.request("POST", "/api/login", body={"role": "cashier", "password": "c2"})[0], 200)
+        self.assertTrue(verify_password("c2", Ledger(self.database).credentials()["cashier"]))
+        admin_change = {**body, "role": "admin", "newPassword": "a1"}
+        self.assertEqual(self.request("POST", "/api/passwords", admin, admin_change)[0], 200)
+        self.assertEqual(self.request("POST", "/api/login", body={"role": "admin", "password": "a1"})[0], 200)
 
     def test_cashier_sale_admin_report_and_refund(self):
         admin = self.sign_in("admin")

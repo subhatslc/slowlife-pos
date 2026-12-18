@@ -27,7 +27,8 @@
   <nav aria-label="POS sections">
     <button data-view="checkout" aria-pressed="true">Checkout</button>
     <button data-view="inventory" aria-pressed="false">Stall stock</button>
-    <button data-view="sales" aria-pressed="false" hidden>Admin dashboard</button>
+    <button data-view="sales" aria-pressed="false" data-admin hidden>Admin dashboard</button>
+    <button data-view="password-settings" aria-pressed="false" data-admin hidden>Password settings</button>
   </nav>
   <section id="checkout" class="checkout">
     <div class="catalog">
@@ -68,6 +69,17 @@
     </div>
     <div id="summary" class="summary"></div>
     <div id="history"></div>
+  </section>
+  <section id="password-settings" class="panel settings" aria-labelledby="password-settings-title" hidden>
+    <h2 id="password-settings-title">Password settings</h2>
+    <form id="password-form" class="fields">
+      <label>Password to change<select name="role"><option value="cashier">Cashier</option><option value="admin">Admin</option></select></label>
+      <label>Current admin password<input name="currentPassword" type="password" autocomplete="current-password" required></label>
+      <label>New password<input name="newPassword" type="password" autocomplete="new-password" required></label>
+      <label>Confirm new password<input name="confirmPassword" type="password" autocomplete="new-password" required></label>
+      <button type="submit" class="primary">Save password</button>
+    </form>
+    <p id="password-result" role="status"></p>
   </section>
   </div>
 </main>

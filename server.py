@@ -1,6 +1,7 @@
 """Local POS server. Expose through a trusted HTTPS proxy for phone testing."""
 import argparse
 import getpass
+import hashlib
 import hmac
 import json
 import os
@@ -19,6 +20,8 @@ from uuid import UUID
 ROOT = Path(__file__).resolve().parent
 INDIA = timezone(timedelta(hours=5, minutes=30))
 SESSION_DURATION = 12 * 60 * 60
+ROLES = ("admin", "cashier")
+PASSWORD_ROUNDS = 600_000
 STATIC = {
     "/": "index.html", "/index.html": "index.html", "/app.js": "app.js",
     "/register.js": "register.js", "/store.js": "store.js", "/scanner.js": "scanner.js",
@@ -37,6 +40,15 @@ class ClientError(Exception):
 def require(condition, message="Invalid request."):
     if not condition:
         raise ClientError(400, message)
+
+
+def password_hash(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PASSWORD_ROUNDS)
+
+
+def verify_password(password, stored):
+    salt, digest = stored
+    return hmac.compare_digest(password_hash(password, salt), digest)
 
 
 def uuid(value):
@@ -86,6 +98,7 @@ class Ledger:
         self.path = path
         with self.connect() as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS credentials (role TEXT PRIMARY KEY, salt BLOB NOT NULL, digest BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS sales (id TEXT PRIMARY KEY, device TEXT NOT NULL, day TEXT NOT NULL, payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS refunds (id TEXT PRIMARY KEY, sale_id TEXT NOT NULL, day TEXT NOT NULL, payload TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS sales_day ON sales(day);
@@ -96,6 +109,22 @@ class Ledger:
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
+
+    def credentials(self):
+        with self.connect() as db:
+            return {role: (salt, digest) for role, salt, digest in db.execute("SELECT role, salt, digest FROM credentials")}
+
+    def save_passwords(self, passwords, *, initialize=False):
+        credentials = {}
+        for role, password in passwords.items():
+            salt = secrets.token_bytes(16)
+            credentials[role] = (salt, password_hash(password, salt))
+        with self.connect() as db:
+            statement = "INSERT OR IGNORE" if initialize else "INSERT OR REPLACE"
+            db.executemany(f"{statement} INTO credentials VALUES (?, ?, ?)", (
+                (role, salt, digest) for role, (salt, digest) in credentials.items()
+            ))
+        return credentials
 
     def add(self, sale):
         payload = json.dumps(sale)
@@ -171,10 +200,10 @@ class Ledger:
 
 
 class POSServer(ThreadingHTTPServer):
-    def __init__(self, port, ledger, passwords):
+    def __init__(self, port, ledger):
         super().__init__(("127.0.0.1", port), Handler)
         self.ledger = ledger
-        self.passwords = passwords
+        self.passwords = ledger.credentials()
         self.sessions = {}
         self.attempts = {}
         self.lock = threading.Lock()
@@ -228,22 +257,44 @@ class Handler(BaseHTTPRequestHandler):
         require(isinstance(body, dict))
         return body
 
+    def check_password(self, role, password, attempt_key, now, error_status=401):
+        attempts = [entry for entry in self.server.attempts.get(attempt_key, []) if entry > now - 60]
+        if len(attempts) >= 10:
+            raise ClientError(429, "Too many attempts. Try again in a minute.")
+        if not verify_password(password, self.server.passwords[role]):
+            self.server.attempts[attempt_key] = attempts + [now]
+            raise ClientError(error_status, "Incorrect password.")
+        self.server.attempts.pop(attempt_key, None)
+
     def login(self, body, old_token):
         role, password = body.get("role"), body.get("password")
-        require(role in ("admin", "cashier") and isinstance(password, str))
-        now = time.monotonic()
+        require(role in ROLES and isinstance(password, str))
         with self.server.lock:
-            attempts = [entry for entry in self.server.attempts.get(role, []) if entry > now - 60]
-            if len(attempts) >= 10:
-                raise ClientError(429, "Too many sign-in attempts. Try again in a minute.")
-            if not hmac.compare_digest(password.encode(), self.server.passwords[role].encode()):
-                self.server.attempts[role] = attempts + [now]
-                raise ClientError(401, "Incorrect password.")
-            self.server.attempts.pop(role, None)
+            now = time.monotonic()
+            self.check_password(role, password, role, now)
             self.server.sessions = {key: value for key, value in self.server.sessions.items() if value[1] > now and key != old_token}
             token = secrets.token_urlsafe(32)
             self.server.sessions[token] = (role, now + SESSION_DURATION)
         self.reply({"role": role}, cookie=self.cookie(token, SESSION_DURATION))
+
+    def change_password(self, body, token):
+        current, role, password = (body.get(key) for key in ("currentPassword", "role", "newPassword"))
+        require(isinstance(current, str) and role in ROLES)
+        require(isinstance(password, str) and password.strip(), "Enter a nonblank new password.")
+        other_role = "cashier" if role == "admin" else "admin"
+        with self.server.lock:
+            now = time.monotonic()
+            active_role, expires = self.server.sessions.get(token, (None, 0))
+            if active_role != "admin" or expires <= now:
+                raise ClientError(401, "Sign in again as admin.")
+            self.check_password("admin", current, "change-password", now, error_status=400)
+            if verify_password(password, self.server.passwords[other_role]):
+                raise ClientError(400, "Use different passwords for admin and cashier.")
+            self.server.passwords.update(self.server.ledger.save_passwords({role: password}))
+            self.server.sessions = {
+                key: value for key, value in self.server.sessions.items() if key == token or value[0] != role
+            }
+        self.reply({})
 
     def route(self):
         url = urlsplit(self.path)
@@ -268,9 +319,11 @@ class Handler(BaseHTTPRequestHandler):
             raise ClientError(404, "Page unavailable.")
         if role is None:
             raise ClientError(401, "Sign in to continue.")
-        protected = (("GET", "/api/sales"), ("POST", "/api/refunds"))
+        protected = (("GET", "/api/sales"), ("POST", "/api/refunds"), ("POST", "/api/passwords"))
         if action in protected and role != "admin":
             raise ClientError(403, "Admin access required.")
+        if action == ("POST", "/api/passwords"):
+            return self.change_password(self.read_body(), token)
         if action == ("GET", "/api/sales"):
             day = parse_qs(url.query).get("day", [""])[0]
             require(re.fullmatch(r"\d{4}-\d{2}-\d{2}", day))
@@ -309,11 +362,21 @@ def main():
     cli.add_argument("--port", type=int, default=8765)
     cli.add_argument("--db", type=Path, default=Path.home() / ".slowlife-pos" / "ledger.sqlite3")
     args = cli.parse_args()
-    passwords = {role: os.environ.get(f"POS_{role.upper()}_PASSWORD") or getpass.getpass(f"Set {role} password: ") for role in ("admin", "cashier")}
-    if len(set(passwords.values())) != 2 or any(not value.strip() for value in passwords.values()):
-        cli.error("Enter a different, nonblank password for each role.")
     args.db.parent.mkdir(parents=True, exist_ok=True)
-    with POSServer(args.port, Ledger(args.db), passwords) as server:
+    ledger = Ledger(args.db)
+    credentials = ledger.credentials()
+    if not credentials:
+        passwords = {
+            role: os.environ.get(f"POS_{role.upper()}_PASSWORD") or getpass.getpass(f"Set {role} password: ")
+            for role in ROLES
+        }
+        if len(set(passwords.values())) != len(ROLES) or any(not value.strip() for value in passwords.values()):
+            cli.error("Enter a different, nonblank password for each role.")
+        ledger.save_passwords(passwords, initialize=True)
+        del passwords
+    elif set(credentials) != set(ROLES):
+        cli.error("The saved password setup is incomplete.")
+    with POSServer(args.port, ledger) as server:
         print(f"Slow Life Co. POS is running at http://127.0.0.1:{args.port}", flush=True)
         try:
             server.serve_forever()

@@ -35,6 +35,8 @@ async function api(path, body) {
 }
 
 function selectView(view) {
+  byId('password-form').reset();
+  byId('password-result').textContent = '';
   for (const tab of document.querySelectorAll('nav button')) {
     tab.setAttribute('aria-pressed', String(tab.dataset.view === view));
     byId(tab.dataset.view).hidden = tab.dataset.view !== view;
@@ -61,7 +63,7 @@ function setRole(next) {
   byId('register').hidden = !role;
   byId('sign-out').hidden = !role;
   byId('session-label').textContent = role === 'admin' ? 'Admin' : role === 'cashier' ? 'Cashier' : '';
-  document.querySelector('[data-view=sales]').hidden = role !== 'admin';
+  for (const tab of document.querySelectorAll('[data-admin]')) tab.hidden = role !== 'admin';
   cart.clear();
   bill.reset();
   byId('confirm-payment').hidden = true;
@@ -311,7 +313,7 @@ updates.onmessage = () => run(refresh);
 for (const tab of document.querySelectorAll('nav button')) {
   tab.addEventListener('click', () => run(async () => {
     const view = tab.dataset.view;
-    if (view === 'sales' && role !== 'admin') return;
+    if (tab.hasAttribute('data-admin') && role !== 'admin') return;
     selectView(view);
     if (view === 'sales') await loadDashboard();
     else clearDashboard();
@@ -327,6 +329,38 @@ byId('login-form').addEventListener('submit', event => {
     setRole(data.role);
     await syncRegister();
   });
+});
+byId('password-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  if (role !== 'admin' || form.dataset.saving) return;
+  const status = byId('password-result');
+  status.textContent = '';
+  const currentPassword = form.elements.currentPassword.value;
+  const newPassword = form.elements.newPassword.value;
+  const target = form.elements.role.value;
+  if (newPassword !== form.elements.confirmPassword.value) {
+    status.textContent = 'The new passwords do not match.';
+    return;
+  }
+  const submit = form.querySelector('button');
+  form.dataset.saving = 'true';
+  submit.disabled = true;
+  try {
+    await api('passwords', { role: target, currentPassword, newPassword });
+    form.reset();
+    status.textContent = (target === 'admin' ? 'Admin' : 'Cashier') + ' password saved.';
+  } catch (error) {
+    if (error.status === 401 || error.status === 403) {
+      setRole(null);
+      byId('notice').textContent = error.message;
+    } else {
+      status.textContent = error.message;
+    }
+  } finally {
+    delete form.dataset.saving;
+    submit.disabled = false;
+  }
 });
 byId('sign-out').addEventListener('click', () => run(async () => {
   await api('logout', {});
