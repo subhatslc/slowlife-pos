@@ -135,6 +135,7 @@ class ZohoSync:
         self.wake = threading.Event()
         self.stop = threading.Event()
         self.full_refresh = threading.Event()
+        self.transfer_lock = threading.Lock()
         self.status = {"catalog": None, "catalog_error": None, "refreshing": False}
         with ledger.connect() as db:
             db.executescript("""
@@ -149,7 +150,13 @@ class ZohoSync:
                 );
                 CREATE TABLE IF NOT EXISTS barcodes (item_id TEXT PRIMARY KEY, barcode TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS zoho_transfers (
+                    id TEXT PRIMARY KEY, number TEXT NOT NULL UNIQUE, direction TEXT NOT NULL, other_location TEXT NOT NULL,
+                    lines TEXT NOT NULL, state TEXT NOT NULL, transfer_order_id TEXT, message TEXT, created TEXT NOT NULL
+                );
             """)
+            if "locations" not in [row[1] for row in db.execute("PRAGMA table_info(zoho_items)")]:
+                db.execute("ALTER TABLE zoho_items ADD COLUMN locations TEXT NOT NULL DEFAULT '{}'")
             # Only sales made after Zoho was connected go to Zoho; older ones were never in its stock.
             db.execute("INSERT OR IGNORE INTO meta VALUES ('zoho_since', ?)", (now(),))
 
@@ -172,8 +179,7 @@ class ZohoSync:
                     return
                 item = self.client.call("GET", f"/items/{item_id}")["item"]
                 stock = next((loc for loc in item.get("locations", []) if str(loc.get("location_id")) == str(location)), None)
-                quantity = int(float((stock or {}).get("location_stock_on_hand") or 0))
-                self.save_item(item, quantity)
+                self.save_item(item)
             if full:
                 with self.ledger.connect() as db:
                     db.execute(f"UPDATE zoho_items SET active=0 WHERE item_id NOT IN ({','.join('?' * len(ids))})", ids)
@@ -183,24 +189,31 @@ class ZohoSync:
         finally:
             self.status["refreshing"] = False
 
-    def save_item(self, item, quantity):
+    def save_item(self, item):
+        """Store an item from GET /items/{id}, with its stock at every location."""
+        locations = {str(loc.get("location_id")): int(float(loc.get("location_stock_on_hand") or 0))
+                     for loc in item.get("locations", [])}
+        quantity = locations.get(str(self.config["location_id"]), 0)
         price = paise(item.get("rate"))
         if not self.config["prices_include_gst"]:
             price = round(price * (1 + float(item.get("tax_percentage") or 0) / 100))
         barcode = str(item.get("ean") or item.get("upc") or item.get("isbn") or "").strip()
         with self.ledger.connect() as db:
             db.execute("""
-                INSERT INTO zoho_items VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO zoho_items (item_id, name, sku, price, stock, barcode, checked, active, locations)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(item_id) DO UPDATE SET name=excluded.name, sku=excluded.sku, price=excluded.price,
-                    stock=excluded.stock, barcode=excluded.barcode, checked=excluded.checked, active=excluded.active
-            """, (str(item["item_id"]), item["name"][:120], item["sku"][:80], price, quantity, barcode, now(), int(quantity > 0)))
+                    stock=excluded.stock, barcode=excluded.barcode, checked=excluded.checked, active=excluded.active,
+                    locations=excluded.locations
+            """, (str(item["item_id"]), item["name"][:120], (item.get("sku") or "")[:80], price, quantity, barcode, now(),
+                  int(quantity > 0), json.dumps(locations)))
 
-    def catalog(self):
+    def catalog(self, everything=False):
         """Stall items with stock = Zoho stock minus stall sales Zoho had not counted when it was read."""
         with self.ledger.connect() as db:
-            items = db.execute("""
-                SELECT z.item_id, z.name, z.sku, z.price, z.stock, COALESCE(NULLIF(b.barcode, ''), z.barcode), z.checked
-                FROM zoho_items z LEFT JOIN barcodes b ON b.item_id = z.item_id WHERE z.active=1 ORDER BY z.name
+            items = db.execute(f"""
+                SELECT z.item_id, z.name, z.sku, z.price, z.stock, COALESCE(NULLIF(b.barcode, ''), z.barcode), z.checked, z.locations
+                FROM zoho_items z LEFT JOIN barcodes b ON b.item_id = z.item_id {"" if everything else "WHERE z.active=1"} ORDER BY z.name
             """).fetchall()
             uncounted = {}
             since, = db.execute("SELECT value FROM meta WHERE key='zoho_since'").fetchone()
@@ -214,12 +227,135 @@ class ZohoSync:
                 for line in sale["items"]:
                     uncounted.setdefault(line.get("zoho") or line["sku"], []).append((posted, line["quantity"]))
         products = []
-        for item_id, name, sku, price, stock, barcode, checked in items:
+        for item_id, name, sku, price, stock, barcode, checked, locations in items:
             pending = uncounted.get(item_id, []) + uncounted.get(sku, [])
             sold = sum(quantity for posted, quantity in pending if posted is None or posted > checked)
-            products.append({"sku": sku, "name": name, "price": price, "zoho": item_id,
-                             "barcode": barcode, "stock": max(stock - sold, 0)})
+            product = {"sku": sku, "name": name, "price": price, "zoho": item_id, "barcode": barcode, "stock": max(stock - sold, 0)}
+            if everything:
+                product["locations"] = json.loads(locations)
+            products.append(product)
         return products
+
+    # ---- stock transfers (admin only) ------------------------------------------------------
+
+    def locations(self):
+        return [{"id": str(loc["location_id"]), "name": loc.get("location_name") or loc.get("name") or str(loc["location_id"])}
+                for loc in self.client.call("GET", "/locations").get("locations", [])
+                if loc.get("status", "active") == "active"]
+
+    def transfers(self, limit=20):
+        with self.ledger.connect() as db:
+            rows = db.execute("""
+                SELECT id, number, direction, other_location, lines, state, message, created
+                FROM zoho_transfers ORDER BY created DESC LIMIT ?
+            """, (limit,)).fetchall()
+        return [{"id": id_, "number": number, "direction": direction, "otherLocation": other, "lines": json.loads(lines),
+                 "state": state, "message": message, "created": created}
+                for id_, number, direction, other, lines, state, message, created in rows]
+
+    def transfer(self, transfer_id, direction, other_location, lines):
+        """Move stock between the stall and another location with one Zoho transfer order.
+
+        Safe to repeat with the same id: the transfer order number is derived from the id, and Zoho
+        is searched for that number before anything is created.
+        """
+        stall = str(self.config["location_id"])
+        number = "POS-TO-" + transfer_id.replace("-", "")[:12].upper()
+        with self.transfer_lock:
+            with self.ledger.connect() as db:
+                row = db.execute("SELECT direction, other_location, lines, state, transfer_order_id FROM zoho_transfers WHERE id=?",
+                                 (transfer_id,)).fetchone()
+            if row:
+                if (row[0], row[1], json.loads(row[2])) != (direction, other_location, lines):
+                    raise ZohoError("This transfer was already started with different items. Start a new transfer.", retry=False)
+                if row[3] == "done":
+                    return self.transfers_by_id(transfer_id)
+                order_id = row[4]
+            else:
+                order_id = None
+            # Check stock with Zoho's latest numbers before anything is created.
+            if not order_id and not self.find_transfer(number):
+                if other_location == stall:
+                    raise ZohoError("Choose a location other than the stall.", retry=False)
+                if other_location not in {loc["id"] for loc in self.locations()}:
+                    raise ZohoError("That Zoho location was not found or is inactive.", retry=False)
+                source = other_location if direction == "to-stall" else stall
+                names = {}
+                for line in lines:
+                    try:
+                        item = self.client.call("GET", f"/items/{line['itemId']}")["item"]
+                    except ZohoError as error:
+                        if error.retry:
+                            raise
+                        raise ZohoError(f"Item {line['itemId']} was not found in Zoho.", retry=False) from None
+                    self.save_item(item)
+                    names[line["itemId"]] = item["name"]
+                    available = self.available(line["itemId"], source)
+                    if line["quantity"] > available:
+                        where = "at the stall" if source == stall else "at that location"
+                        raise ZohoError(f"Only {available} of {item['name']} {where}; you asked to move {line['quantity']}.", retry=False)
+                with self.ledger.connect() as db:
+                    db.execute("""
+                        INSERT INTO zoho_transfers (id, number, direction, other_location, lines, state, created)
+                        VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                        ON CONFLICT(id) DO UPDATE SET state='pending', message=NULL
+                    """, (transfer_id, number, direction, other_location, json.dumps(lines), now()))
+            else:
+                names = {}
+                with self.ledger.connect() as db:
+                    db.execute("""
+                        INSERT OR IGNORE INTO zoho_transfers (id, number, direction, other_location, lines, state, created)
+                        VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                    """, (transfer_id, number, direction, other_location, json.dumps(lines), now()))
+            try:
+                order = self.find_transfer(number)
+                if not order:
+                    with self.ledger.connect() as db:
+                        known = dict(db.execute("SELECT item_id, name FROM zoho_items").fetchall())
+                    from_location, to_location = (other_location, stall) if direction == "to-stall" else (stall, other_location)
+                    order = self.client.call("POST", "/transferorders", {"ignore_auto_number_generation": "true"}, {
+                        "transfer_order_number": number, "date": datetime.now(INDIA).date().isoformat(),
+                        "from_location_id": from_location, "to_location_id": to_location,
+                        "description": "Stall POS: " + ("stock sent to the stall" if direction == "to-stall" else "leftovers returned from the stall"),
+                        "line_items": [{"item_id": line["itemId"], "name": names.get(line["itemId"]) or known.get(line["itemId"], line["itemId"]),
+                                        "quantity_transfer": line["quantity"]} for line in lines],
+                    })["transfer_order"]
+                order_id = str(order["transfer_order_id"])
+                self.set_transfer(transfer_id, state="created", transfer_order_id=order_id)
+                if order.get("status") != "transferred":
+                    self.client.call("POST", f"/transferorders/{order_id}/markastransferred",
+                                     {"date": datetime.now(INDIA).date().isoformat()})
+                self.set_transfer(transfer_id, state="done", message=None)
+            except ZohoError as error:
+                self.set_transfer(transfer_id, state="error", message=str(error))
+                raise
+            # Show the new stall stock straight away rather than waiting for the next refresh.
+            for line in lines:
+                try:
+                    self.save_item(self.client.call("GET", f"/items/{line['itemId']}")["item"])
+                except ZohoError:
+                    pass
+            return self.transfers_by_id(transfer_id)
+
+    def transfers_by_id(self, transfer_id):
+        return next(t for t in self.transfers(limit=10_000) if t["id"] == transfer_id)
+
+    def find_transfer(self, number):
+        found = self.client.call("GET", "/transferorders", {"transfer_order_number": number}).get("transfer_orders", [])
+        return next((order for order in found if order.get("transfer_order_number") == number), None)
+
+    def set_transfer(self, transfer_id, **fields):
+        with self.ledger.connect() as db:
+            db.execute(f"UPDATE zoho_transfers SET {', '.join(k + '=?' for k in fields)} WHERE id=?", (*fields.values(), transfer_id))
+
+    def available(self, item_id, location):
+        """Units that can leave a location. For the stall, unsent POS sales are already gone."""
+        if location == str(self.config["location_id"]):
+            product = next((p for p in self.catalog(everything=True) if p["zoho"] == item_id), None)
+            return product["stock"] if product else 0
+        with self.ledger.connect() as db:
+            row = db.execute("SELECT locations FROM zoho_items WHERE item_id=?", (item_id,)).fetchone()
+        return json.loads(row[0]).get(location, 0) if row else 0
 
     def set_barcode(self, item_id, barcode):
         with self.ledger.connect() as db:

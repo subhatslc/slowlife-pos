@@ -30,6 +30,14 @@ class FakeZoho(ThreadingHTTPServer):
         self.invoices, self.payments, self.calls = {}, [], []
         self.fail_next_payment = False
         self.round_totals = False
+        self.locations = [{"location_id": STALL, "location_name": "Stall", "status": "active"},
+                          {"location_id": MAIN, "location_name": "Main", "status": "active"},
+                          {"location_id": "902", "location_name": "Old godown", "status": "inactive"}]
+        self.transfer_orders = {}
+        self.down = False              # every API call fails with 503
+        self.lose_create_reply = False  # transfer order is created, but the reply is lost
+        self.fail_mark = False          # mark-as-received fails once
+        self.lock = threading.Lock()
 
 
 class FakeHandler(BaseHTTPRequestHandler):
@@ -52,6 +60,39 @@ class FakeHandler(BaseHTTPRequestHandler):
         if url.path == "/oauth/v2/token":
             return self.reply({"access_token": "token", "expires_in": 3600})
         assert self.headers["Authorization"] == "Zoho-oauthtoken token"
+        if server.down:
+            return self.reply({"code": 1, "message": "Service unavailable"}, 503)
+        if url.path == "/inventory/v1/transferorders":
+            query = {key: values[0] for key, values in parse_qs(url.query).items()}
+            assert query.get("ignore_auto_number_generation") == "true"
+            with server.lock:
+                if any(o["transfer_order_number"] == body["transfer_order_number"] for o in server.transfer_orders.values()):
+                    return self.reply({"code": 1001, "message": "Transfer order number already exists."}, 400)
+                for line in body["line_items"]:
+                    stock = server.items[line["item_id"]]["stock"].get(body["from_location_id"], 0)
+                    if line["quantity_transfer"] > stock:
+                        return self.reply({"code": 2, "message": "Insufficient stock in the source location."}, 400)
+                order_id = str(8000 + len(server.transfer_orders))
+                order = {"transfer_order_id": order_id, "status": "in_transit", **body}
+                server.transfer_orders[order_id] = order
+            if server.lose_create_reply:
+                server.lose_create_reply = False
+                return self.reply({"code": 1, "message": "Gateway timeout"}, 504)
+            return self.reply({"code": 0, "transfer_order": order}, 201)
+        if url.path.endswith("/markastransferred"):
+            if server.fail_mark:
+                server.fail_mark = False
+                return self.reply({"code": 1, "message": "Server busy"}, 503)
+            assert parse_qs(url.query).get("date")
+            with server.lock:
+                order = server.transfer_orders[url.path.split("/")[-2]]
+                if order["status"] != "transferred":
+                    for line in order["line_items"]:
+                        stock = server.items[line["item_id"]]["stock"]
+                        stock[order["from_location_id"]] -= line["quantity_transfer"]
+                        stock[order["to_location_id"]] = stock.get(order["to_location_id"], 0) + line["quantity_transfer"]
+                    order["status"] = "transferred"
+            return self.reply({"code": 0, "message": "The status of the Transfer Order has been updated."})
         if url.path == "/inventory/v1/invoices":
             invoice_id = str(5000 + len(server.invoices))
             total = 0.0
@@ -86,6 +127,15 @@ class FakeHandler(BaseHTTPRequestHandler):
         server = self.server
         server.calls.append(("GET", url.path, query))
         parts = url.path.split("/")
+        if server.down and url.path != "/oauth/v2/token":
+            return self.reply({"code": 1, "message": "Service unavailable"}, 503)
+        if url.path == "/inventory/v1/locations":
+            return self.reply({"code": 0, "locations": server.locations})
+        if url.path == "/inventory/v1/transferorders":
+            found = [o for o in server.transfer_orders.values() if o["transfer_order_number"] == query.get("transfer_order_number")]
+            return self.reply({"code": 0, "transfer_orders": found})
+        if url.path.startswith("/inventory/v1/items/") and parts[-1] not in server.items:
+            return self.reply({"code": 2006, "message": "Item does not exist."}, 404)
         if url.path == "/inventory/v1/items":
             items = [{k: v for k, v in item.items() if k != "stock"} for item in server.items.values()]
             return self.reply({"code": 0, "items": items, "page_context": {"has_more_page": False}})

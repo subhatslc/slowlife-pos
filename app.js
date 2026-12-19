@@ -195,7 +195,7 @@ function renderCheckout() {
     tile.append(element('strong', item.name), element('small', item.sku + ' · ' + item.stock + ' in stock'), element('span', money(item.price)));
     return tile;
   }));
-  if (!products.length) byId('products').append(element('p', search ? 'No matching products.' : 'Add products under Stall stock to start.'));
+  if (!products.length) byId('products').append(element('p', search ? 'No matching products.' : zohoMode ? 'No stock at the stall yet. The admin can send stock under Move stock.' : 'Add products under Stall stock to start.'));
   let subtotal = 0;
   byId('cart').replaceChildren(...Array.from(cart, ([sku, quantity]) => {
     const item = state.products.find(product => product.sku === sku);
@@ -255,7 +255,7 @@ function renderZohoStock() {
     }
     return row;
   }));
-  if (!state.products.length) byId('zoho-list').append(element('p', 'No stock at the stall location yet. Move stock to it in Zoho with a transfer order, then ask the admin to refresh.'));
+  if (!state.products.length) byId('zoho-list').append(element('p', 'No stock at the stall yet. The admin can send stock under Move stock.'));
 }
 
 const zohoStates = {
@@ -479,6 +479,7 @@ for (const tab of document.querySelectorAll('nav button')) {
     else clearDashboard();
     if (view === 'cashiers') await loadCashiers();
     if (view === 'zoho-sync') await loadZoho();
+    if (view === 'move-stock') await loadTransfers();
   }));
 }
 
@@ -716,6 +717,155 @@ byId('add-cashier').addEventListener('submit', event => {
     await loadCashiers();
   });
 });
+// ---- Move stock (admin, Zoho only) ----
+let transferOptions;
+let transferId = crypto.randomUUID();
+const transferQuantities = new Map();
+const transferDirection = () => byId('transfer-form').elements.direction.value;
+const newTransfer = () => { transferId = crypto.randomUUID(); };
+
+async function loadTransfers() {
+  if (role !== 'admin') return;
+  try {
+    transferOptions = await api('transfers');
+  } catch (error) {
+    if (error.status === 401 || error.status === 403) setRole(null);
+    throw error;
+  }
+  const select = byId('transfer-location');
+  const chosen = select.value;
+  select.replaceChildren(...transferOptions.locations.map(loc => new Option(loc.name, loc.id)));
+  if (transferOptions.locations.some(loc => loc.id === chosen)) select.value = chosen;
+  renderTransferForm();
+  byId('transfer-history').replaceChildren(...transferOptions.transfers.map(transfer => {
+    const row = element('article', undefined, 'row');
+    const label = element('div');
+    const where = transferOptions.locations.find(loc => loc.id === transfer.otherLocation)?.name ?? 'other location';
+    const units = transfer.lines.reduce((sum, line) => sum + line.quantity, 0);
+    const names = new Map(transferOptions.items.map(item => [item.zoho, item.name]));
+    label.append(
+      element('strong', (transfer.direction === 'to-stall' ? where + ' → Stall' : 'Stall → ' + where) + ' · ' + units + ' units · ' + transfer.number),
+      element('small', ' ' + new Date(transfer.created).toLocaleString('en-IN') + ' · ' + transfer.lines.map(line => line.quantity + ' × ' + (names.get(line.itemId) ?? line.itemId)).join(', ')),
+    );
+    if (transfer.state !== 'done') label.append(element('p', 'Not finished: ' + (transfer.message ?? 'unknown problem') + ' Submit the same transfer again to finish it.'));
+    row.append(label);
+    return row;
+  }));
+  if (!transferOptions.transfers.length) byId('transfer-history').append(element('p', 'No transfers yet.'));
+}
+
+function renderTransferForm() {
+  if (!transferOptions) return;
+  const toStall = transferDirection() === 'to-stall';
+  const other = byId('transfer-location').value;
+  const otherName = transferOptions.locations.find(loc => loc.id === other)?.name ?? 'location';
+  byId('other-label').textContent = toStall ? 'From location' : 'Return to location';
+  byId('other-column').textContent = 'At ' + otherName;
+  byId('fill-leftovers').hidden = toStall;
+  const query = byId('transfer-search').value.trim().toLowerCase();
+  const source = item => toStall ? (item.locations[other] ?? 0) : item.stock;
+  const rows = transferOptions.items
+    .filter(item => source(item) > 0 || transferQuantities.get(item.zoho))
+    .filter(item => !query || (item.name + ' ' + item.sku).toLowerCase().includes(query));
+  byId('transfer-note').textContent = transferOptions.locations.length
+    ? (toStall ? 'Products with stock at ' + otherName : 'Products at the stall') + ' · stock read ' + (transferOptions.stockRead ? new Date(transferOptions.stockRead).toLocaleString('en-IN') : 'not yet') + '. Zoho is re-checked when you submit.'
+    : 'Zoho has no other active location.';
+  byId('transfer-table').tBodies[0].replaceChildren(...rows.map(item => {
+    const row = element('tr');
+    const input = element('input');
+    input.type = 'number';
+    input.min = '0';
+    input.max = String(source(item));
+    input.step = '1';
+    input.inputMode = 'numeric';
+    input.value = transferQuantities.get(item.zoho) ?? '';
+    input.setAttribute('aria-label', 'Units of ' + item.name + ' to move');
+    input.addEventListener('input', () => {
+      const value = Number(input.value);
+      if (input.value === '' || value === 0) transferQuantities.delete(item.zoho);
+      else transferQuantities.set(item.zoho, value);
+      newTransfer();
+      renderTransferSummary();
+    });
+    const name = element('td');
+    name.append(element('strong', item.name), element('small', ' ' + item.sku));
+    const cell = element('td');
+    cell.append(input);
+    row.append(name, element('td', String(item.locations[other] ?? 0)), element('td', String(item.stock)), cell);
+    return row;
+  }));
+  if (!rows.length) {
+    const cell = element('td', query ? 'No matching products.' : toStall ? 'No stock at ' + otherName + '.' : 'Nothing at the stall to return.');
+    cell.colSpan = 4;
+    const row = element('tr');
+    row.append(cell);
+    byId('transfer-table').tBodies[0].append(row);
+  }
+  renderTransferSummary();
+}
+
+function transferLines() {
+  return [...transferQuantities].filter(([, quantity]) => quantity > 0).map(([itemId, quantity]) => ({ itemId, quantity }));
+}
+
+function transferProblem() {
+  const toStall = transferDirection() === 'to-stall';
+  const other = byId('transfer-location').value;
+  if (!other) return 'Choose a location.';
+  for (const { itemId, quantity } of transferLines()) {
+    const item = transferOptions.items.find(entry => entry.zoho === itemId);
+    const available = toStall ? (item.locations[other] ?? 0) : item.stock;
+    if (!Number.isInteger(quantity) || quantity < 1) return 'Enter whole units for ' + item.name + '.';
+    if (quantity > available) return 'Only ' + available + ' of ' + item.name + (toStall ? ' at that location.' : ' at the stall.');
+  }
+  return transferLines().length ? '' : 'Enter units for at least one product.';
+}
+
+function renderTransferSummary() {
+  const lines = transferLines();
+  const units = lines.reduce((sum, line) => sum + line.quantity, 0);
+  byId('transfer-summary').textContent = lines.length ? lines.length + (lines.length === 1 ? ' product, ' : ' products, ') + units + (units === 1 ? ' unit' : ' units') + ' selected.' : '';
+  byId('transfer-error').textContent = lines.length ? transferProblem() : '';
+}
+
+for (const input of byId('transfer-form').elements.direction) input.addEventListener('change', () => { transferQuantities.clear(); newTransfer(); renderTransferForm(); });
+byId('transfer-location').addEventListener('change', () => { transferQuantities.clear(); newTransfer(); renderTransferForm(); });
+byId('transfer-search').addEventListener('input', renderTransferForm);
+byId('fill-leftovers').addEventListener('click', () => {
+  transferQuantities.clear();
+  for (const item of transferOptions.items) if (item.stock > 0) transferQuantities.set(item.zoho, item.stock);
+  newTransfer();
+  renderTransferForm();
+});
+byId('transfer-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const problem = transferProblem();
+  byId('transfer-error').textContent = problem;
+  if (problem) return;
+  const toStall = transferDirection() === 'to-stall';
+  const where = byId('transfer-location').selectedOptions[0].text;
+  const lines = transferLines();
+  const units = lines.reduce((sum, line) => sum + line.quantity, 0);
+  if (!confirm((toStall ? 'Send ' + units + ' units from ' + where + ' to the stall?' : 'Return ' + units + ' units from the stall to ' + where + '?') + ' This creates a transfer order in Zoho.')) return;
+  const submit = byId('transfer-submit');
+  submit.disabled = true;
+  run(async () => {
+    try {
+      const transfer = await api('transfers', { id: transferId, direction: transferDirection(), otherLocation: byId('transfer-location').value, lines });
+      transferQuantities.clear();
+      newTransfer();
+      byId('notice').textContent = 'Transfer ' + transfer.number + ' created in Zoho and received. Stall stock is updated.';
+      await syncRegister();
+    } catch (error) {
+      byId('transfer-error').textContent = error.message + (error.status >= 500 || !error.status ? ' Nothing was lost: press the button again to finish this transfer.' : '');
+      throw error;
+    } finally {
+      submit.disabled = false;
+      await loadTransfers();
+    }
+  });
+});
+
 const network = () => { byId('network').textContent = navigator.onLine ? 'Online' : 'Offline'; };
 window.addEventListener('online', () => {
   network();

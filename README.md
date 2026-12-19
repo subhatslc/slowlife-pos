@@ -64,7 +64,7 @@ Deployment on Hostinger and live Zoho syncing require additional setup. Use
 sample data and keep the ledger file and passwords private.
 
 Run the billing and scanner checks with `npm test`, and the server and Zoho
-checks with `py -m unittest test_server test_zoho` on Windows.
+checks with `py -m unittest test_server test_zoho test_transfers` on Windows.
 
 ## Connect Zoho Inventory (optional)
 
@@ -85,6 +85,14 @@ on each device. When Zoho is connected:
 - Refunds are **not** sent to Zoho automatically. They are listed under
   **Zoho sync → Refunds to enter in Zoho**: create the sales return and credit
   note in Zoho, then click **Entered in Zoho**.
+- **Move stock** (admin only) creates Zoho transfer orders without opening Zoho:
+  **Send stock to the stall** from another location before an event, and
+  **Return leftovers from the stall** afterwards (**Fill in all leftovers**
+  enters everything still at the stall). Each transfer is marked as received
+  straight away, so stock moves at once. Stock is checked with Zoho before
+  anything is created, sales not yet sent to Zoho cannot be returned, and
+  pressing the button again after a failure finishes the same transfer instead
+  of creating a second one. Transfers are numbered `POS-TO-…` in Zoho.
 - Barcodes are read from the Zoho item's EAN/UPC/ISBN field. The admin can also
   set a barcode under **Stall stock**; it applies on every device.
 
@@ -93,7 +101,8 @@ on each device. When Zoho is connected:
 1. Check GST: gear icon → Taxes → GST Settings (GSTIN and state), and that each
    stall product has its HSN code and GST rate.
 2. Create a location for the stall: gear icon → Locations → New, for example
-   **Stall**. Before each event, move stock to it with a **transfer order**.
+   **Stall**. Before each event, move stock to it under **Move stock** in the
+   POS (or with a transfer order in Zoho).
 3. Create a customer for stall sales, for example **Stall walk-in customer**,
    with GST treatment **Consumer** and place of supply = the stall's state.
 4. Check whether your item selling prices include GST. Setup asks this.

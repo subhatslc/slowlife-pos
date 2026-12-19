@@ -29,6 +29,7 @@
     <button data-view="checkout" aria-pressed="true">Checkout</button>
     <button data-view="inventory" aria-pressed="false">Stall stock</button>
     <button data-view="sales" aria-pressed="false" data-admin hidden>Admin dashboard</button>
+    <button data-view="move-stock" aria-pressed="false" data-admin data-zoho hidden>Move stock</button>
     <button data-view="zoho-sync" aria-pressed="false" data-admin data-zoho hidden>Zoho sync</button>
     <button data-view="cashiers" aria-pressed="false" data-admin hidden>Cashiers</button>
     <button data-view="password-settings" aria-pressed="false" data-admin hidden>Admin password</button>
@@ -70,6 +71,25 @@
     </form>
     <div id="stock-list"></div>
     </div>
+  </section>
+  <section id="move-stock" hidden>
+    <h2>Move stock</h2>
+    <p>Creates a transfer order in Zoho Inventory and marks it as received, so stock moves straight away.</p>
+    <form id="transfer-form" class="fields">
+      <fieldset class="choice"><legend>What are you doing?</legend>
+        <label><input type="radio" name="direction" value="to-stall" checked> Send stock to the stall</label>
+        <label><input type="radio" name="direction" value="from-stall"> Return leftovers from the stall</label>
+      </fieldset>
+      <label><span id="other-label">From location</span><select id="transfer-location" required></select></label>
+      <label>Find a product<input id="transfer-search" type="search" placeholder="Name or SKU" autocomplete="off"></label>
+      <div class="row"><small id="transfer-note"></small><button type="button" id="fill-leftovers" hidden>Fill in all leftovers</button></div>
+      <div class="table-wrap"><table id="transfer-table"><thead><tr><th>Product</th><th id="other-column">At location</th><th>At stall</th><th>Units to move</th></tr></thead><tbody></tbody></table></div>
+      <p id="transfer-summary"></p>
+      <p id="transfer-error" role="alert"></p>
+      <button type="submit" class="primary" id="transfer-submit">Create transfer in Zoho</button>
+    </form>
+    <h3>Recent transfers</h3>
+    <div id="transfer-history"></div>
   </section>
   <section id="zoho-sync" hidden>
     <h2>Zoho sync</h2>

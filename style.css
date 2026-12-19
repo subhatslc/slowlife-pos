@@ -64,3 +64,16 @@ dialog form[method=dialog]{display:flex;justify-content:end;gap:.5rem;margin-top
 #zoho-list .controls input{width:11rem}
 #zoho-problems p{margin:.25rem 0}
 #zoho-sync h3{margin-top:1.25rem}
+
+.choice{border:0;padding:0;margin:0;display:flex;gap:1.25rem;flex-wrap:wrap}
+.choice legend{font-weight:600;margin-bottom:.4rem}
+.choice label{display:flex;gap:.4rem;align-items:center;font-weight:500}
+#transfer-table{width:100%;border-collapse:collapse;font-size:.92rem}
+#transfer-table th,#transfer-table td{padding:.5rem .75rem;border-bottom:1px solid var(--line);text-align:right}
+#transfer-table th:first-child,#transfer-table td:first-child{text-align:left}
+#transfer-table input{width:6rem;text-align:right}
+#transfer-error{color:#9b2c1f}
+#transfer-form .choice label{display:flex;flex-direction:row;grid-template-columns:none;white-space:nowrap;width:auto}
+#transfer-form .choice input{width:auto;margin:0}
+#transfer-summary:empty,#transfer-error:empty{display:none}
+#move-stock h3{margin-top:1.75rem}

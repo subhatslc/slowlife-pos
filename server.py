@@ -459,6 +459,47 @@ class Handler(BaseHTTPRequestHandler):
             raise ClientError(400, "Unknown Zoho action.")
         self.reply({})
 
+    def transfer_options(self):
+        sync = self.server.zoho
+        if not sync:
+            raise ClientError(400, "Zoho is not connected.")
+        try:
+            locations = sync.locations()
+        except zoho.ZohoError as error:
+            raise ClientError(502, str(error))
+        stall = str(sync.config["location_id"])
+        self.reply({
+            "stall": next((loc for loc in locations if loc["id"] == stall), {"id": stall, "name": "Stall"}),
+            "locations": [loc for loc in locations if loc["id"] != stall],
+            "items": [{key: item[key] for key in ("zoho", "name", "sku", "stock", "locations")} for item in sync.catalog(everything=True)],
+            "stockRead": sync.status["catalog"],
+            "transfers": sync.transfers(),
+        })
+
+    def make_transfer(self, body):
+        sync = self.server.zoho
+        if not sync:
+            raise ClientError(400, "Zoho is not connected.")
+        transfer_id = uuid(body.get("id"))
+        direction, other, lines = body.get("direction"), body.get("otherLocation"), body.get("lines")
+        require(direction in ("to-stall", "from-stall"), "Choose whether stock goes to or from the stall.")
+        require(isinstance(other, str) and other.isdigit() and len(other) <= 30, "Choose the other Zoho location.")
+        require(isinstance(lines, list) and 0 < len(lines) <= 200, "Add at least one product to move.")
+        clean, seen = [], set()
+        for line in lines:
+            require(isinstance(line, dict), "Invalid product line.")
+            item_id, quantity = line.get("itemId"), line.get("quantity")
+            require(isinstance(item_id, str) and item_id.isdigit() and len(item_id) <= 30, "Invalid product.")
+            require(item_id not in seen, "Each product can appear only once in a transfer.")
+            require(type(quantity) is int and 0 < quantity <= 100_000, "Enter a whole number of units, at least 1.")
+            seen.add(item_id)
+            clean.append({"itemId": item_id, "quantity": quantity})
+        try:
+            result = sync.transfer(transfer_id, direction, other, clean)
+        except zoho.ZohoError as error:
+            raise ClientError(502 if error.retry else 400, str(error))
+        self.reply(result)
+
     def route(self):
         url = urlsplit(self.path)
         if self.command == "GET" and url.path in STATIC:
@@ -484,7 +525,8 @@ class Handler(BaseHTTPRequestHandler):
         if role is None:
             raise ClientError(401, "Sign in to continue.")
         protected = (("GET", "/api/sales"), ("POST", "/api/refunds"), ("POST", "/api/passwords"),
-                     ("GET", "/api/cashiers"), ("POST", "/api/cashiers"), ("GET", "/api/zoho"), ("POST", "/api/zoho"))
+                     ("GET", "/api/cashiers"), ("POST", "/api/cashiers"), ("GET", "/api/zoho"), ("POST", "/api/zoho"),
+                     ("GET", "/api/transfers"), ("POST", "/api/transfers"))
         if action in protected and role != "admin":
             raise ClientError(403, "Admin access required.")
         if action == ("POST", "/api/passwords"):
@@ -516,6 +558,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(self.zoho_report())
         if action == ("POST", "/api/zoho"):
             return self.zoho_action(self.read_body())
+        if action == ("GET", "/api/transfers"):
+            return self.transfer_options()
+        if action == ("POST", "/api/transfers"):
+            return self.make_transfer(self.read_body())
         if action == ("POST", "/api/refunds"):
             self.server.ledger.refund(self.read_body())
             return self.reply({})
