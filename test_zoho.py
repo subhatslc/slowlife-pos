@@ -1,0 +1,256 @@
+"""Tests the Zoho connection against a small fake Zoho Inventory server."""
+import json
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
+
+import zoho
+from server import Ledger, normalized_sale
+
+STALL, MAIN = "900", "901"
+
+
+class FakeZoho(ThreadingHTTPServer):
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), FakeHandler)
+        self.items = {
+            "11": {"item_id": "11", "name": "Peppermint Oil 10ml", "sku": "PEP10", "rate": 350, "tax_percentage": 18,
+                   "ean": "8901234567890", "product_type": "goods", "stock": {STALL: 12, MAIN: 100}},
+            "12": {"item_id": "12", "name": "Lavender Oil 10ml", "sku": "LAV10", "rate": 400, "tax_percentage": 18,
+                   "product_type": "goods", "stock": {STALL: 5, MAIN: 40}},
+            "13": {"item_id": "13", "name": "Warehouse-only Oil", "sku": "WH1", "rate": 300, "tax_percentage": 18,
+                   "product_type": "goods", "stock": {MAIN: 9}},
+        }
+        self.invoices, self.payments, self.calls = {}, [], []
+        self.fail_next_payment = False
+        self.round_totals = False
+        self.locations = [{"location_id": STALL, "location_name": "Stall", "status": "active"},
+                          {"location_id": MAIN, "location_name": "Main", "status": "active"},
+                          {"location_id": "902", "location_name": "Old godown", "status": "inactive"}]
+        self.transfer_orders = {}
+        self.down = False              # every API call fails with 503
+        self.lose_create_reply = False  # transfer order is created, but the reply is lost
+        self.fail_mark = False          # mark-as-received fails once
+        self.lock = threading.Lock()
+
+
+class FakeHandler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def reply(self, data, status=200):
+        raw = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_POST(self):
+        url = urlsplit(self.path)
+        server = self.server
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        server.calls.append(("POST", url.path, body))
+        if url.path == "/oauth/v2/token":
+            return self.reply({"access_token": "token", "expires_in": 3600})
+        assert self.headers["Authorization"] == "Zoho-oauthtoken token"
+        if server.down:
+            return self.reply({"code": 1, "message": "Service unavailable"}, 503)
+        if url.path == "/inventory/v1/transferorders":
+            query = {key: values[0] for key, values in parse_qs(url.query).items()}
+            assert query.get("ignore_auto_number_generation") == "true"
+            with server.lock:
+                if any(o["transfer_order_number"] == body["transfer_order_number"] for o in server.transfer_orders.values()):
+                    return self.reply({"code": 1001, "message": "Transfer order number already exists."}, 400)
+                for line in body["line_items"]:
+                    stock = server.items[line["item_id"]]["stock"].get(body["from_location_id"], 0)
+                    if line["quantity_transfer"] > stock:
+                        return self.reply({"code": 2, "message": "Insufficient stock in the source location."}, 400)
+                order_id = str(8000 + len(server.transfer_orders))
+                order = {"transfer_order_id": order_id, "status": "in_transit", **body}
+                server.transfer_orders[order_id] = order
+            if server.lose_create_reply:
+                server.lose_create_reply = False
+                return self.reply({"code": 1, "message": "Gateway timeout"}, 504)
+            return self.reply({"code": 0, "transfer_order": order}, 201)
+        if url.path.endswith("/markastransferred"):
+            if server.fail_mark:
+                server.fail_mark = False
+                return self.reply({"code": 1, "message": "Server busy"}, 503)
+            assert parse_qs(url.query).get("date")
+            with server.lock:
+                order = server.transfer_orders[url.path.split("/")[-2]]
+                if order["status"] != "transferred":
+                    for line in order["line_items"]:
+                        stock = server.items[line["item_id"]]["stock"]
+                        stock[order["from_location_id"]] -= line["quantity_transfer"]
+                        stock[order["to_location_id"]] = stock.get(order["to_location_id"], 0) + line["quantity_transfer"]
+                    order["status"] = "transferred"
+            return self.reply({"code": 0, "message": "The status of the Transfer Order has been updated."})
+        if url.path == "/inventory/v1/invoices":
+            invoice_id = str(5000 + len(server.invoices))
+            total = 0.0
+            for line in body["line_items"]:
+                item = server.items[line["item_id"]]
+                item["stock"][line["location_id"]] -= line["quantity"]
+                total += line["rate"] * line["quantity"] - float(line.get("discount", 0))
+            if server.round_totals:
+                total = round(total)
+            invoice = {"invoice_id": invoice_id, "invoice_number": f"INV-{len(server.invoices) + 1:05d}", "status": "draft",
+                       "total": round(total, 2), "balance": round(total, 2), **body}
+            server.invoices[invoice_id] = invoice
+            return self.reply({"code": 0, "invoice": invoice}, 201)
+        if url.path.endswith("/status/sent"):
+            server.invoices[url.path.split("/")[-3]]["status"] = "sent"
+            return self.reply({"code": 0})
+        if url.path == "/inventory/v1/customerpayments":
+            if server.fail_next_payment:
+                server.fail_next_payment = False
+                return self.reply({"code": 1, "message": "Server busy"}, 503)
+            for applied in body["invoices"]:
+                invoice = server.invoices[applied["invoice_id"]]
+                invoice["balance"] = round(invoice["balance"] - applied["amount_applied"], 2)
+                invoice["status"] = "paid" if invoice["balance"] <= 0 else "partially_paid"
+            server.payments.append(body)
+            return self.reply({"code": 0, "payment": {"payment_id": str(7000 + len(server.payments))}}, 201)
+        self.reply({"code": 404, "message": "not found"}, 404)
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        query = {key: values[0] for key, values in parse_qs(url.query).items()}
+        server = self.server
+        server.calls.append(("GET", url.path, query))
+        parts = url.path.split("/")
+        if server.down and url.path != "/oauth/v2/token":
+            return self.reply({"code": 1, "message": "Service unavailable"}, 503)
+        if url.path == "/inventory/v1/locations":
+            return self.reply({"code": 0, "locations": server.locations})
+        if url.path == "/inventory/v1/transferorders":
+            found = [o for o in server.transfer_orders.values() if o["transfer_order_number"] == query.get("transfer_order_number")]
+            return self.reply({"code": 0, "transfer_orders": found})
+        if url.path.startswith("/inventory/v1/items/") and parts[-1] not in server.items:
+            return self.reply({"code": 2006, "message": "Item does not exist."}, 404)
+        if url.path == "/inventory/v1/items":
+            items = [{k: v for k, v in item.items() if k != "stock"} for item in server.items.values()]
+            return self.reply({"code": 0, "items": items, "page_context": {"has_more_page": False}})
+        if url.path.startswith("/inventory/v1/items/"):
+            item = server.items[parts[-1]]
+            locations = [{"location_id": loc, "location_stock_on_hand": str(qty)} for loc, qty in item["stock"].items()]
+            return self.reply({"code": 0, "item": {**{k: v for k, v in item.items() if k != "stock"}, "locations": locations}})
+        if url.path == "/inventory/v1/invoices":
+            found = [i for i in server.invoices.values() if i["reference_number"] == query.get("reference_number")]
+            return self.reply({"code": 0, "invoices": found})
+        if url.path.startswith("/inventory/v1/invoices/"):
+            return self.reply({"code": 0, "invoice": server.invoices[parts[-1]]})
+        self.reply({"code": 404, "message": "not found"}, 404)
+
+
+class ZohoSyncTest(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeZoho()
+        threading.Thread(target=self.fake.serve_forever, daemon=True).start()
+        self.addCleanup(self.fake.server_close)
+        self.addCleanup(self.fake.shutdown)
+        base = f"http://127.0.0.1:{self.fake.server_port}"
+        files = tempfile.TemporaryDirectory()
+        self.addCleanup(files.cleanup)
+        path = Path(files.name) / "zoho.json"
+        path.write_text(json.dumps({
+            "client_id": "id", "client_secret": "secret", "refresh_token": "refresh", "organization_id": "1",
+            "location_id": STALL, "customer_id": "77", "accounts_url": base, "api_url": base,
+        }))
+        self.config = zoho.load_config(path)
+        self.ledger = Ledger(Path(files.name) / "ledger.sqlite3")
+        self.sync = zoho.ZohoSync(self.config, self.ledger, zoho.ZohoClient(self.config, min_interval=0))
+
+    def sell(self, lines, discount=0, payment="UPI"):
+        time.sleep(0.002)  # keep sale times after the connection time
+        sale = normalized_sale({
+            "id": str(uuid4()), "device": str(uuid4()), "time": datetime.now(timezone.utc).isoformat(),
+            "payment": payment, "discount": discount, "items": lines,
+        })
+        sale["cashier"] = {"id": "c1", "name": "Asha"}
+        self.ledger.add(sale)
+        return sale
+
+    def test_catalog_reads_only_stall_location_stock(self):
+        self.sync.refresh_catalog(full=True)
+        products = {p["sku"]: p for p in self.sync.catalog()}
+        self.assertEqual(set(products), {"PEP10", "LAV10"})
+        self.assertEqual((products["PEP10"]["stock"], products["PEP10"]["price"], products["PEP10"]["barcode"]), (12, 35000, "8901234567890"))
+        self.sync.set_barcode("12", "123456")
+        self.assertEqual({p["sku"]: p["barcode"] for p in self.sync.catalog()}["LAV10"], "123456")
+
+    def test_prices_without_gst_are_grossed_up(self):
+        self.config["prices_include_gst"] = False
+        self.sync.refresh_catalog(full=True)
+        self.assertEqual({p["sku"]: p["price"] for p in self.sync.catalog()}["PEP10"], 41300)
+
+    def test_sale_becomes_one_paid_invoice_even_when_retried(self):
+        self.sync.refresh_catalog(full=True)
+        sale = self.sell([{"sku": "PEP10", "name": "Peppermint", "price": 35000, "quantity": 2, "zoho": "11"},
+                          {"sku": "LAV10", "name": "Lavender", "price": 40000, "quantity": 1}], discount=5000)
+        # Stock drops in the POS straight away, before Zoho has the invoice.
+        self.assertEqual({p["sku"]: p["stock"] for p in self.sync.catalog()}, {"PEP10": 10, "LAV10": 4})
+        self.fake.fail_next_payment = True
+        self.sync.post_pending()
+        self.assertEqual(self.sync.statuses([sale["id"]])[sale["id"]]["state"], "retrying")
+        self.sync.retry(sale["id"])
+        self.sync.post_pending()
+        self.sync.post_pending()
+        self.assertEqual(len(self.fake.invoices), 1)
+        [invoice] = self.fake.invoices.values()
+        self.assertEqual((invoice["status"], invoice["total"], invoice["balance"]), ("paid", 1050.0, 0))
+        self.assertTrue(invoice["is_inclusive_tax"])
+        self.assertEqual(invoice["reference_number"], "TSLC-" + sale["id"].upper())
+        self.assertEqual([line["location_id"] for line in invoice["line_items"]], [STALL, STALL])
+        self.assertIn("Asha", invoice["notes"])
+        self.assertEqual(self.fake.payments[0]["payment_mode"], "Bank Transfer")
+        self.assertEqual(self.sync.statuses([sale["id"]])[sale["id"]], {"state": "paid", "invoice": "INV-00001", "message": None})
+        # After Zoho's stock is read again the sale is not subtracted twice.
+        self.sync.refresh_catalog(full=False)
+        self.assertEqual({p["sku"]: p["stock"] for p in self.sync.catalog()}, {"PEP10": 10, "LAV10": 4})
+
+    def test_lost_reply_does_not_create_a_second_invoice(self):
+        self.sync.refresh_catalog(full=True)
+        sale = self.sell([{"sku": "PEP10", "name": "Peppermint", "price": 35000, "quantity": 1}])
+        self.sync.post_pending()
+        # Simulate the POS forgetting it already created the invoice (for example a crash mid-reply).
+        with self.ledger.connect() as db:
+            db.execute("UPDATE zoho_sales SET state='pending', invoice_id=NULL, payment_id=NULL WHERE sale_id=?", (sale["id"],))
+        self.sync.post_pending()
+        self.assertEqual((len(self.fake.invoices), len(self.fake.payments)), (1, 1))
+
+    def test_total_mismatch_and_unknown_sku_need_attention(self):
+        self.sync.refresh_catalog(full=True)
+        self.fake.round_totals = True
+        odd = self.sell([{"sku": "PEP10", "name": "Peppermint", "price": 35050, "quantity": 1}], payment="Cash")
+        unknown = self.sell([{"sku": "NOPE", "name": "Mystery", "price": 100, "quantity": 1}])
+        self.sync.post_pending()
+        statuses = self.sync.statuses([odd["id"], unknown["id"]])
+        self.assertEqual(statuses[odd["id"]]["state"], "review")
+        self.assertEqual(statuses[unknown["id"]]["state"], "error")
+        self.assertIn("NOPE", statuses[unknown["id"]]["message"])
+        self.assertEqual(self.sync.summary()["attention"], 2)
+        self.sync.mark_checked(odd["id"])
+        self.sync.post_pending()
+        self.assertEqual(self.sync.summary()["attention"], 1)
+        self.assertEqual(len(self.fake.invoices), 1)
+
+    def test_sales_before_connecting_are_not_sent(self):
+        old = normalized_sale({"id": str(uuid4()), "device": str(uuid4()), "time": "2026-01-01T10:00:00+00:00",
+                               "payment": "Cash", "discount": 0, "items": [{"sku": "PEP10", "name": "P", "price": 1, "quantity": 1}]})
+        self.ledger.add(old)
+        self.sync.refresh_catalog(full=True)
+        self.sync.post_pending()
+        self.assertEqual(self.fake.invoices, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -29,6 +29,8 @@
     <button data-view="checkout" aria-pressed="true">Checkout</button>
     <button data-view="inventory" aria-pressed="false">Stall stock</button>
     <button data-view="sales" aria-pressed="false" data-admin hidden>Admin dashboard</button>
+    <button data-view="move-stock" aria-pressed="false" data-admin data-zoho hidden>Move stock</button>
+    <button data-view="zoho-sync" aria-pressed="false" data-admin data-zoho hidden>Zoho sync</button>
     <button data-view="cashiers" aria-pressed="false" data-admin hidden>Cashiers</button>
     <button data-view="password-settings" aria-pressed="false" data-admin hidden>Admin password</button>
   </nav>
@@ -51,6 +53,12 @@
   </section>
   <section id="inventory" hidden>
     <h2>Stall stock</h2>
+    <div id="zoho-stock" hidden>
+      <p>Products, prices and stock come from the stall location in Zoho Inventory and are shared by every device. Sales reduce stock here straight away; Zoho is re-checked every 30 minutes.</p>
+      <div class="row"><small id="catalog-status"></small><button type="button" id="refresh-zoho" data-admin-only hidden>Refresh all from Zoho</button></div>
+      <div id="zoho-list"></div>
+    </div>
+    <div id="manual-stock">
     <p>Add products and enter the units assigned to this device for your stall. These quantities are local.</p>
     <form id="add-product" class="panel fields">
       <label>Product name<input name="name" required maxlength="120"></label>
@@ -62,6 +70,37 @@
       <button type="submit" class="primary">Add product</button>
     </form>
     <div id="stock-list"></div>
+    </div>
+  </section>
+  <section id="move-stock" hidden>
+    <h2>Move stock</h2>
+    <p>Creates a transfer order in Zoho Inventory and marks it as received, so stock moves straight away.</p>
+    <form id="transfer-form" class="fields">
+      <fieldset class="choice"><legend>What are you doing?</legend>
+        <label><input type="radio" name="direction" value="to-stall" checked> Send stock to the stall</label>
+        <label><input type="radio" name="direction" value="from-stall"> Return leftovers from the stall</label>
+      </fieldset>
+      <label><span id="other-label">From location</span><select id="transfer-location" required></select></label>
+      <label>Find a product<input id="transfer-search" type="search" placeholder="Name or SKU" autocomplete="off"></label>
+      <div class="row"><small id="transfer-note"></small><button type="button" id="fill-leftovers" hidden>Fill in all leftovers</button></div>
+      <div class="table-wrap"><table id="transfer-table"><thead><tr><th>Product</th><th id="other-column">At location</th><th>At stall</th><th>Units to move</th></tr></thead><tbody></tbody></table></div>
+      <p id="transfer-summary"></p>
+      <p id="transfer-error" role="alert"></p>
+      <button type="submit" class="primary" id="transfer-submit">Create transfer in Zoho</button>
+    </form>
+    <h3>Recent transfers</h3>
+    <div id="transfer-history"></div>
+  </section>
+  <section id="zoho-sync" hidden>
+    <h2>Zoho sync</h2>
+    <p>Each stall sale becomes a paid invoice for the stall location in Zoho Inventory.</p>
+    <div id="zoho-summary" class="summary"></div>
+    <div class="row"><small id="zoho-catalog"></small><button type="button" id="refresh-zoho-sync">Refresh</button></div>
+    <h3>Needs attention</h3>
+    <div id="zoho-problems"></div>
+    <h3>Refunds to enter in Zoho</h3>
+    <p>Refunds are not sent to Zoho automatically. In Zoho, create a sales return and credit note against the invoice (and return the items to the stall location if you restocked them), then mark the refund as entered here.</p>
+    <div id="zoho-refunds"></div>
   </section>
   <section id="sales" hidden>
     <h2>Sales &amp; returns</h2>

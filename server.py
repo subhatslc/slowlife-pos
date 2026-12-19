@@ -17,6 +17,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
+import zoho
+
 ROOT = Path(__file__).resolve().parent
 INDIA = timezone(timedelta(hours=5, minutes=30))
 SESSION_DURATION = 12 * 60 * 60
@@ -75,7 +77,11 @@ def normalized_sale(body):
         require(isinstance(name, str) and 0 < len(name) <= 120)
         require(integer(price, 999_999_999) and integer(quantity, 1_000_000) and quantity > 0)
         seen.add(sku)
-        items.append({"sku": sku, "name": name, "price": price, "quantity": quantity})
+        entry = {"sku": sku, "name": name, "price": price, "quantity": quantity}
+        if line.get("zoho"):
+            require(isinstance(line["zoho"], str) and line["zoho"].isdigit() and len(line["zoho"]) <= 30)
+            entry["zoho"] = line["zoho"]
+        items.append(entry)
     subtotal = sum(line["price"] * line["quantity"] for line in items)
     require(subtotal <= 9_007_199_254_740_991 and integer(body["discount"], subtotal))
     discount = body["discount"]
@@ -237,9 +243,10 @@ class Ledger:
 
 
 class POSServer(ThreadingHTTPServer):
-    def __init__(self, port, ledger):
+    def __init__(self, port, ledger, zoho_sync=None):
         super().__init__(("127.0.0.1", port), Handler)
         self.ledger = ledger
+        self.zoho = zoho_sync
         self.passwords = ledger.credentials()
         self.sessions = {}
         self.attempts = {}
@@ -396,6 +403,103 @@ class Handler(BaseHTTPRequestHandler):
             sale["cashier"] = {"id": user["id"], "name": user["name"]}
         return sale
 
+    def zoho_report(self):
+        if not self.server.zoho:
+            return {"connected": False}
+        report = self.server.zoho.summary()
+        with self.server.ledger.connect() as db:
+            problems = db.execute("""
+                SELECT s.payload, z.state, z.message, z.invoice_number FROM zoho_sales z JOIN sales s ON s.id = z.sale_id
+                WHERE z.state IN ('error', 'review') ORDER BY s.day DESC LIMIT 100
+            """).fetchall()
+            since, = db.execute("SELECT value FROM meta WHERE key='zoho_since'").fetchone()
+            db.execute("CREATE TABLE IF NOT EXISTS zoho_refunds_entered (refund_id TEXT PRIMARY KEY)")
+            refunds = db.execute("""
+                SELECT r.payload, s.payload, z.invoice_number FROM refunds r JOIN sales s ON s.id = r.sale_id
+                LEFT JOIN zoho_sales z ON z.sale_id = s.id
+                WHERE r.id NOT IN (SELECT refund_id FROM zoho_refunds_entered) ORDER BY r.rowid DESC LIMIT 100
+            """).fetchall()
+        report["problems"] = [
+            {"saleId": sale["id"], "time": sale["time"], "total": sale["total"], "state": state, "message": message,
+             "invoice": number, "cashier": sale.get("cashier", {}).get("name", "Unassigned")}
+            for sale, state, message, number in ((json.loads(p), st, m, n) for p, st, m, n in problems)
+        ]
+        report["refunds"] = [
+            {"id": refund["id"], "time": refund["time"], "total": refund["total"], "restock": refund["restock"],
+             "invoice": number, "items": refund["items"], "saleId": sale["id"]}
+            for refund, sale, number in ((json.loads(r), json.loads(p), n) for r, p, n in refunds)
+            if sale["time"] >= since
+        ]
+        return report
+
+    def zoho_action(self, body):
+        sync = self.server.zoho
+        if not sync:
+            raise ClientError(400, "Zoho is not connected.")
+        action = body.get("action")
+        if action == "refresh":
+            sync.full_refresh.set()
+            sync.wake.set()
+        elif action in ("retry", "checked"):
+            sale_id = uuid(body.get("saleId"))
+            (sync.retry if action == "retry" else sync.mark_checked)(sale_id)
+        elif action == "refund-entered":
+            refund_id = uuid(body.get("refundId"))
+            with self.server.ledger.connect() as db:
+                db.execute("CREATE TABLE IF NOT EXISTS zoho_refunds_entered (refund_id TEXT PRIMARY KEY)")
+                db.execute("INSERT OR IGNORE INTO zoho_refunds_entered VALUES (?)", (refund_id,))
+        elif action == "barcode":
+            item_id, barcode = body.get("itemId"), body.get("barcode")
+            require(isinstance(item_id, str) and isinstance(barcode, str) and len(barcode.strip()) <= 80)
+            try:
+                sync.set_barcode(item_id, barcode.strip())
+            except zoho.ZohoError as error:
+                raise ClientError(400, str(error))
+        else:
+            raise ClientError(400, "Unknown Zoho action.")
+        self.reply({})
+
+    def transfer_options(self):
+        sync = self.server.zoho
+        if not sync:
+            raise ClientError(400, "Zoho is not connected.")
+        try:
+            locations = sync.locations()
+        except zoho.ZohoError as error:
+            raise ClientError(502, str(error))
+        stall = str(sync.config["location_id"])
+        self.reply({
+            "stall": next((loc for loc in locations if loc["id"] == stall), {"id": stall, "name": "Stall"}),
+            "locations": [loc for loc in locations if loc["id"] != stall],
+            "items": [{key: item[key] for key in ("zoho", "name", "sku", "stock", "locations")} for item in sync.catalog(everything=True)],
+            "stockRead": sync.status["catalog"],
+            "transfers": sync.transfers(),
+        })
+
+    def make_transfer(self, body):
+        sync = self.server.zoho
+        if not sync:
+            raise ClientError(400, "Zoho is not connected.")
+        transfer_id = uuid(body.get("id"))
+        direction, other, lines = body.get("direction"), body.get("otherLocation"), body.get("lines")
+        require(direction in ("to-stall", "from-stall"), "Choose whether stock goes to or from the stall.")
+        require(isinstance(other, str) and other.isdigit() and len(other) <= 30, "Choose the other Zoho location.")
+        require(isinstance(lines, list) and 0 < len(lines) <= 200, "Add at least one product to move.")
+        clean, seen = [], set()
+        for line in lines:
+            require(isinstance(line, dict), "Invalid product line.")
+            item_id, quantity = line.get("itemId"), line.get("quantity")
+            require(isinstance(item_id, str) and item_id.isdigit() and len(item_id) <= 30, "Invalid product.")
+            require(item_id not in seen, "Each product can appear only once in a transfer.")
+            require(type(quantity) is int and 0 < quantity <= 100_000, "Enter a whole number of units, at least 1.")
+            seen.add(item_id)
+            clean.append({"itemId": item_id, "quantity": quantity})
+        try:
+            result = sync.transfer(transfer_id, direction, other, clean)
+        except zoho.ZohoError as error:
+            raise ClientError(502 if error.retry else 400, str(error))
+        self.reply(result)
+
     def route(self):
         url = urlsplit(self.path)
         if self.command == "GET" and url.path in STATIC:
@@ -421,7 +525,8 @@ class Handler(BaseHTTPRequestHandler):
         if role is None:
             raise ClientError(401, "Sign in to continue.")
         protected = (("GET", "/api/sales"), ("POST", "/api/refunds"), ("POST", "/api/passwords"),
-                     ("GET", "/api/cashiers"), ("POST", "/api/cashiers"))
+                     ("GET", "/api/cashiers"), ("POST", "/api/cashiers"), ("GET", "/api/zoho"), ("POST", "/api/zoho"),
+                     ("GET", "/api/transfers"), ("POST", "/api/transfers"))
         if action in protected and role != "admin":
             raise ClientError(403, "Admin access required.")
         if action == ("POST", "/api/passwords"):
@@ -433,11 +538,30 @@ class Handler(BaseHTTPRequestHandler):
         if action == ("GET", "/api/sales"):
             day = parse_qs(url.query).get("day", [""])[0]
             require(re.fullmatch(r"\d{4}-\d{2}-\d{2}", day))
-            return self.reply(self.server.ledger.history(day))
+            sales = self.server.ledger.history(day)
+            if self.server.zoho:
+                statuses = self.server.zoho.statuses([sale["id"] for sale in sales])
+                for sale in sales:
+                    sale["zoho"] = statuses.get(sale["id"])
+            return self.reply(sales)
         if action == ("POST", "/api/sales"):
             body = self.read_body()
             self.server.ledger.add(self.stamp(normalized_sale(body), body, user))
+            if self.server.zoho:
+                self.server.zoho.wake.set()
             return self.reply({})
+        if action == ("GET", "/api/catalog"):
+            if not self.server.zoho:
+                return self.reply({"source": "manual"})
+            return self.reply({"source": "zoho", "products": self.server.zoho.catalog()})
+        if action == ("GET", "/api/zoho"):
+            return self.reply(self.zoho_report())
+        if action == ("POST", "/api/zoho"):
+            return self.zoho_action(self.read_body())
+        if action == ("GET", "/api/transfers"):
+            return self.transfer_options()
+        if action == ("POST", "/api/transfers"):
+            return self.make_transfer(self.read_body())
         if action == ("POST", "/api/refunds"):
             self.server.ledger.refund(self.read_body())
             return self.reply({})
@@ -468,7 +592,12 @@ def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("--port", type=int, default=8765)
     cli.add_argument("--db", type=Path, default=Path.home() / ".slowlife-pos" / "ledger.sqlite3")
+    cli.add_argument("--zoho-config", type=Path, default=Path.home() / ".slowlife-pos" / "zoho.json")
+    cli.add_argument("--zoho-setup", action="store_true", help="connect the POS to Zoho Inventory, then exit")
     args = cli.parse_args()
+    if args.zoho_setup:
+        zoho.setup(args.zoho_config)
+        return
     args.db.parent.mkdir(parents=True, exist_ok=True)
     ledger = Ledger(args.db)
     if "admin" not in ledger.credentials():
@@ -485,7 +614,14 @@ def main():
             ledger.add_cashier(clean_name(name), clean_password(cashier))
         except ClientError as error:
             cli.error(str(error))
-    with POSServer(args.port, ledger) as server:
+    config = zoho.load_config(args.zoho_config)
+    sync = zoho.ZohoSync(config, ledger) if config else None
+    with POSServer(args.port, ledger, sync) as server:
+        if sync:
+            sync.start()
+            print("Zoho Inventory connected. Stall stock and invoices sync in the background.", flush=True)
+        else:
+            print("Zoho Inventory not connected (stock is managed in the POS). Run with --zoho-setup to connect.", flush=True)
         print(f"Slow Life Co. POS is running at http://127.0.0.1:{args.port}", flush=True)
         try:
             server.serve_forever()

@@ -25,6 +25,7 @@ let cashierList = [];
 let dashboardSales = [];
 let reportRequest = 0;
 let syncing = false;
+let zohoMode = false;
 
 async function api(path, body) {
   const options = body === undefined ? {} : {
@@ -71,7 +72,7 @@ function setRole(next) {
   byId('register').hidden = !role;
   byId('sign-out').hidden = !role;
   byId('session-label').textContent = role === 'admin' ? 'Signed in as Admin' : role === 'cashier' ? 'Cashier: ' + user.name : '';
-  for (const tab of document.querySelectorAll('[data-admin]')) tab.hidden = role !== 'admin';
+  updateTabs();
   cart.clear();
   bill.reset();
   byId('confirm-payment').hidden = true;
@@ -108,7 +109,19 @@ async function syncRegister() {
       await api('sales', { ...sale, device: device.device });
       await transaction(data => { data.pending = data.pending.filter(item => item.id !== sale.id); });
     }
-    const restocks = await api('restocks?' + new URLSearchParams({ device: device.device }));
+    const catalog = await api('catalog');
+    if (catalog.source === 'zoho') {
+      // Zoho mode: every device shows the shared stall stock, less this device's sales not yet uploaded.
+      await transaction(data => {
+        const unsent = new Map();
+        for (const sale of data.pending ?? []) for (const line of sale.items) unsent.set(line.sku, (unsent.get(line.sku) ?? 0) + line.quantity);
+        data.products = catalog.products.map(item => ({ ...item, stock: Math.max(item.stock - (unsent.get(item.sku) ?? 0), 0) }));
+        data.zoho = true;
+      });
+    } else if (device.zoho) {
+      await transaction(data => { data.zoho = false; });
+    }
+    const restocks = catalog.source === 'zoho' ? [] : await api('restocks?' + new URLSearchParams({ device: device.device }));
     if (restocks.length) {
       await transaction(data => {
         data.appliedRestocks ??= [];
@@ -182,7 +195,7 @@ function renderCheckout() {
     tile.append(element('strong', item.name), element('small', item.sku + ' · ' + item.stock + ' in stock'), element('span', money(item.price)));
     return tile;
   }));
-  if (!products.length) byId('products').append(element('p', search ? 'No matching products.' : 'Add products under Stall stock to start.'));
+  if (!products.length) byId('products').append(element('p', search ? 'No matching products.' : zohoMode ? 'No stock at the stall yet. The admin can send stock under Move stock.' : 'Add products under Stall stock to start.'));
   let subtotal = 0;
   byId('cart').replaceChildren(...Array.from(cart, ([sku, quantity]) => {
     const item = state.products.find(product => product.sku === sku);
@@ -206,7 +219,100 @@ function renderCheckout() {
   bill.querySelector('[type=submit]').disabled = !cart.size || discount > subtotal;
 }
 
+function updateTabs() {
+  for (const tab of document.querySelectorAll('[data-admin]')) tab.hidden = role !== 'admin' || (tab.hasAttribute('data-zoho') && !zohoMode);
+  for (const node of document.querySelectorAll('[data-admin-only]')) node.hidden = role !== 'admin';
+  const current = document.querySelector('nav button[aria-pressed=true]');
+  if (current?.hidden) selectView('checkout');
+}
+
+function renderZohoStock() {
+  byId('catalog-status').textContent = state.products.length + ' products at the stall location';
+  byId('zoho-list').replaceChildren(...state.products.map(item => {
+    const row = element('article', undefined, 'row');
+    const label = element('div');
+    label.append(element('strong', item.name), element('small', ' ' + item.sku + ' · ' + item.stock + ' in stock · ' + money(item.price)));
+    row.append(label);
+    if (role === 'admin') {
+      const form = element('form', undefined, 'controls');
+      const input = element('input');
+      input.value = item.barcode ?? '';
+      input.maxLength = 80;
+      input.placeholder = 'Barcode';
+      input.setAttribute('aria-label', 'Barcode for ' + item.name);
+      form.append(input, element('button', 'Save barcode'));
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        run(async () => {
+          await api('zoho', { action: 'barcode', itemId: item.zoho, barcode: input.value });
+          byId('notice').textContent = 'Barcode saved for ' + item.name + '. It applies on every device.';
+          await syncRegister();
+        });
+      });
+      row.append(form);
+    } else {
+      row.append(element('small', item.barcode ? 'Barcode ' + item.barcode : 'No barcode'));
+    }
+    return row;
+  }));
+  if (!state.products.length) byId('zoho-list').append(element('p', 'No stock at the stall yet. The admin can send stock under Move stock.'));
+}
+
+const zohoStates = {
+  pending: 'Waiting to send to Zoho', retrying: 'Waiting to send to Zoho (retrying)', invoiced: 'Sending to Zoho',
+  paid: 'In Zoho', review: 'Zoho: check total', error: 'Zoho: needs attention',
+};
+function zohoLabel(sale) {
+  if (!sale.zoho) return zohoMode ? 'Waiting to send to Zoho' : '';
+  return sale.zoho.state === 'paid' ? 'Zoho ' + sale.zoho.invoice : zohoStates[sale.zoho.state] ?? sale.zoho.state;
+}
+
+async function loadZoho() {
+  if (role !== 'admin') return;
+  let report;
+  try {
+    report = await api('zoho');
+  } catch (error) {
+    if (error.status === 401 || error.status === 403) setRole(null);
+    throw error;
+  }
+  if (!report.connected) return;
+  const cards = [['Sent to Zoho', report.posted], ['Waiting to send', report.waiting], ['Needs attention', report.attention]];
+  byId('zoho-summary').replaceChildren(...cards.map(([label, value]) => {
+    const card = element('div');
+    card.append(element('small', label), element('h3', String(value)));
+    return card;
+  }));
+  byId('zoho-catalog').textContent = report.catalogError ? 'Could not read Zoho stock: ' + report.catalogError
+    : report.refreshing ? 'Reading stock from Zoho…'
+    : report.catalog ? 'Stall stock last read from Zoho ' + new Date(report.catalog).toLocaleString('en-IN') : 'Stall stock not read yet.';
+  byId('zoho-problems').replaceChildren(...report.problems.map(problem => {
+    const row = element('article', undefined, 'row');
+    const label = element('div');
+    label.append(element('strong', money(problem.total) + ' · ' + problem.cashier + ' · ' + new Date(problem.time).toLocaleString('en-IN')),
+      element('p', problem.message ?? 'Unknown problem.'), element('small', 'Receipt ' + receiptNumber({ id: problem.saleId }) + (problem.invoice ? ' · Zoho ' + problem.invoice : '')));
+    const controls = element('div', undefined, 'controls');
+    if (problem.state === 'review') controls.append(button('Mark as checked', async () => { await api('zoho', { action: 'checked', saleId: problem.saleId }); await loadZoho(); }));
+    else controls.append(button('Try again', async () => { await api('zoho', { action: 'retry', saleId: problem.saleId }); byId('notice').textContent = 'Sending again to Zoho.'; await loadZoho(); }));
+    row.append(label, controls);
+    return row;
+  }));
+  if (!report.problems.length) byId('zoho-problems').append(element('p', 'Nothing needs attention.'));
+  byId('zoho-refunds').replaceChildren(...report.refunds.map(refund => {
+    const row = element('article', undefined, 'row');
+    const label = element('div');
+    label.append(element('strong', 'Refund ' + money(refund.total) + (refund.invoice ? ' · invoice ' + refund.invoice : '')),
+      element('small', ' ' + refund.items.map(line => line.quantity + ' × ' + line.name).join(', ') + (refund.restock ? ' · return to stall stock' : ' · not restocked')));
+    row.append(label, button('Entered in Zoho', async () => { await api('zoho', { action: 'refund-entered', refundId: refund.id }); await loadZoho(); }));
+    return row;
+  }));
+  if (!report.refunds.length) byId('zoho-refunds').append(element('p', 'No refunds to enter.'));
+}
+
 function renderStock() {
+  byId('zoho-stock').hidden = !zohoMode;
+  byId('manual-stock').hidden = zohoMode;
+  if (zohoMode) return renderZohoStock();
   byId('stock-list').replaceChildren(...state.products.map(item => {
     const row = element('article', undefined, 'row');
     const form = element('form', undefined, 'controls');
@@ -298,7 +404,8 @@ function renderSales() {
   }));
   byId('history').replaceChildren(...daily.map(entry => {
     const row = element('article', undefined, 'row');
-    row.append(element('strong', entry.type + ' · ' + money(entry.total)), element('small', entry.reference + ' · ' + entry.payment + ' · ' + entry.cashier.name));
+    const zohoText = entry.type === 'Sale' ? zohoLabel(entry) : '';
+    row.append(element('strong', entry.type + ' · ' + money(entry.total)), element('small', entry.reference + ' · ' + entry.payment + ' · ' + entry.cashier.name + (zohoText ? ' · ' + zohoText : '')));
     if (entry.type === 'Sale') row.append(button('Receipt', () => receipt(entry, true)));
     return row;
   }));
@@ -347,6 +454,10 @@ function startReturn(sale) {
 const updates = new BroadcastChannel('slowlife-stall-pos');
 async function refresh() {
   state = await transaction();
+  if (zohoMode !== !!state.zoho) {
+    zohoMode = !!state.zoho;
+    updateTabs();
+  }
   renderCheckout();
   renderStock();
   const pending = state.pending?.length ?? 0;
@@ -367,6 +478,8 @@ for (const tab of document.querySelectorAll('nav button')) {
     if (view === 'sales') await loadDashboard();
     else clearDashboard();
     if (view === 'cashiers') await loadCashiers();
+    if (view === 'zoho-sync') await loadZoho();
+    if (view === 'move-stock') await loadTransfers();
   }));
 }
 
@@ -508,6 +621,12 @@ byId('return-dialog').addEventListener('close', () => byId('return-error')?.remo
 byId('print').addEventListener('click', () => window.print());
 byId('report-date').value = date(Date.now());
 byId('report-date').addEventListener('change', () => run(loadDashboard));
+byId('refresh-zoho-sync').addEventListener('click', () => run(loadZoho));
+byId('refresh-zoho').addEventListener('click', () => run(async () => {
+  await api('zoho', { action: 'refresh' });
+  byId('notice').textContent = 'Reading every item from Zoho. This can take a few minutes for a large catalogue; stock updates here as it finishes.';
+}));
+setInterval(() => { if (!byId('zoho-sync').hidden && navigator.onLine) void run(loadZoho); }, 15000);
 byId('report-cashier').addEventListener('change', () => run(async () => renderSales()));
 byId('refresh-sales').addEventListener('click', () => run(loadDashboard));
 byId('export').addEventListener('click', () => run(() => {
@@ -598,6 +717,155 @@ byId('add-cashier').addEventListener('submit', event => {
     await loadCashiers();
   });
 });
+// ---- Move stock (admin, Zoho only) ----
+let transferOptions;
+let transferId = crypto.randomUUID();
+const transferQuantities = new Map();
+const transferDirection = () => byId('transfer-form').elements.direction.value;
+const newTransfer = () => { transferId = crypto.randomUUID(); };
+
+async function loadTransfers() {
+  if (role !== 'admin') return;
+  try {
+    transferOptions = await api('transfers');
+  } catch (error) {
+    if (error.status === 401 || error.status === 403) setRole(null);
+    throw error;
+  }
+  const select = byId('transfer-location');
+  const chosen = select.value;
+  select.replaceChildren(...transferOptions.locations.map(loc => new Option(loc.name, loc.id)));
+  if (transferOptions.locations.some(loc => loc.id === chosen)) select.value = chosen;
+  renderTransferForm();
+  byId('transfer-history').replaceChildren(...transferOptions.transfers.map(transfer => {
+    const row = element('article', undefined, 'row');
+    const label = element('div');
+    const where = transferOptions.locations.find(loc => loc.id === transfer.otherLocation)?.name ?? 'other location';
+    const units = transfer.lines.reduce((sum, line) => sum + line.quantity, 0);
+    const names = new Map(transferOptions.items.map(item => [item.zoho, item.name]));
+    label.append(
+      element('strong', (transfer.direction === 'to-stall' ? where + ' → Stall' : 'Stall → ' + where) + ' · ' + units + ' units · ' + transfer.number),
+      element('small', ' ' + new Date(transfer.created).toLocaleString('en-IN') + ' · ' + transfer.lines.map(line => line.quantity + ' × ' + (names.get(line.itemId) ?? line.itemId)).join(', ')),
+    );
+    if (transfer.state !== 'done') label.append(element('p', 'Not finished: ' + (transfer.message ?? 'unknown problem') + ' Submit the same transfer again to finish it.'));
+    row.append(label);
+    return row;
+  }));
+  if (!transferOptions.transfers.length) byId('transfer-history').append(element('p', 'No transfers yet.'));
+}
+
+function renderTransferForm() {
+  if (!transferOptions) return;
+  const toStall = transferDirection() === 'to-stall';
+  const other = byId('transfer-location').value;
+  const otherName = transferOptions.locations.find(loc => loc.id === other)?.name ?? 'location';
+  byId('other-label').textContent = toStall ? 'From location' : 'Return to location';
+  byId('other-column').textContent = 'At ' + otherName;
+  byId('fill-leftovers').hidden = toStall;
+  const query = byId('transfer-search').value.trim().toLowerCase();
+  const source = item => toStall ? (item.locations[other] ?? 0) : item.stock;
+  const rows = transferOptions.items
+    .filter(item => source(item) > 0 || transferQuantities.get(item.zoho))
+    .filter(item => !query || (item.name + ' ' + item.sku).toLowerCase().includes(query));
+  byId('transfer-note').textContent = transferOptions.locations.length
+    ? (toStall ? 'Products with stock at ' + otherName : 'Products at the stall') + ' · stock read ' + (transferOptions.stockRead ? new Date(transferOptions.stockRead).toLocaleString('en-IN') : 'not yet') + '. Zoho is re-checked when you submit.'
+    : 'Zoho has no other active location.';
+  byId('transfer-table').tBodies[0].replaceChildren(...rows.map(item => {
+    const row = element('tr');
+    const input = element('input');
+    input.type = 'number';
+    input.min = '0';
+    input.max = String(source(item));
+    input.step = '1';
+    input.inputMode = 'numeric';
+    input.value = transferQuantities.get(item.zoho) ?? '';
+    input.setAttribute('aria-label', 'Units of ' + item.name + ' to move');
+    input.addEventListener('input', () => {
+      const value = Number(input.value);
+      if (input.value === '' || value === 0) transferQuantities.delete(item.zoho);
+      else transferQuantities.set(item.zoho, value);
+      newTransfer();
+      renderTransferSummary();
+    });
+    const name = element('td');
+    name.append(element('strong', item.name), element('small', ' ' + item.sku));
+    const cell = element('td');
+    cell.append(input);
+    row.append(name, element('td', String(item.locations[other] ?? 0)), element('td', String(item.stock)), cell);
+    return row;
+  }));
+  if (!rows.length) {
+    const cell = element('td', query ? 'No matching products.' : toStall ? 'No stock at ' + otherName + '.' : 'Nothing at the stall to return.');
+    cell.colSpan = 4;
+    const row = element('tr');
+    row.append(cell);
+    byId('transfer-table').tBodies[0].append(row);
+  }
+  renderTransferSummary();
+}
+
+function transferLines() {
+  return [...transferQuantities].filter(([, quantity]) => quantity > 0).map(([itemId, quantity]) => ({ itemId, quantity }));
+}
+
+function transferProblem() {
+  const toStall = transferDirection() === 'to-stall';
+  const other = byId('transfer-location').value;
+  if (!other) return 'Choose a location.';
+  for (const { itemId, quantity } of transferLines()) {
+    const item = transferOptions.items.find(entry => entry.zoho === itemId);
+    const available = toStall ? (item.locations[other] ?? 0) : item.stock;
+    if (!Number.isInteger(quantity) || quantity < 1) return 'Enter whole units for ' + item.name + '.';
+    if (quantity > available) return 'Only ' + available + ' of ' + item.name + (toStall ? ' at that location.' : ' at the stall.');
+  }
+  return transferLines().length ? '' : 'Enter units for at least one product.';
+}
+
+function renderTransferSummary() {
+  const lines = transferLines();
+  const units = lines.reduce((sum, line) => sum + line.quantity, 0);
+  byId('transfer-summary').textContent = lines.length ? lines.length + (lines.length === 1 ? ' product, ' : ' products, ') + units + (units === 1 ? ' unit' : ' units') + ' selected.' : '';
+  byId('transfer-error').textContent = lines.length ? transferProblem() : '';
+}
+
+for (const input of byId('transfer-form').elements.direction) input.addEventListener('change', () => { transferQuantities.clear(); newTransfer(); renderTransferForm(); });
+byId('transfer-location').addEventListener('change', () => { transferQuantities.clear(); newTransfer(); renderTransferForm(); });
+byId('transfer-search').addEventListener('input', renderTransferForm);
+byId('fill-leftovers').addEventListener('click', () => {
+  transferQuantities.clear();
+  for (const item of transferOptions.items) if (item.stock > 0) transferQuantities.set(item.zoho, item.stock);
+  newTransfer();
+  renderTransferForm();
+});
+byId('transfer-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const problem = transferProblem();
+  byId('transfer-error').textContent = problem;
+  if (problem) return;
+  const toStall = transferDirection() === 'to-stall';
+  const where = byId('transfer-location').selectedOptions[0].text;
+  const lines = transferLines();
+  const units = lines.reduce((sum, line) => sum + line.quantity, 0);
+  if (!confirm((toStall ? 'Send ' + units + ' units from ' + where + ' to the stall?' : 'Return ' + units + ' units from the stall to ' + where + '?') + ' This creates a transfer order in Zoho.')) return;
+  const submit = byId('transfer-submit');
+  submit.disabled = true;
+  run(async () => {
+    try {
+      const transfer = await api('transfers', { id: transferId, direction: transferDirection(), otherLocation: byId('transfer-location').value, lines });
+      transferQuantities.clear();
+      newTransfer();
+      byId('notice').textContent = 'Transfer ' + transfer.number + ' created in Zoho and received. Stall stock is updated.';
+      await syncRegister();
+    } catch (error) {
+      byId('transfer-error').textContent = error.message + (error.status >= 500 || !error.status ? ' Nothing was lost: press the button again to finish this transfer.' : '');
+      throw error;
+    } finally {
+      submit.disabled = false;
+      await loadTransfers();
+    }
+  });
+});
+
 const network = () => { byId('network').textContent = navigator.onLine ? 'Online' : 'Offline'; };
 window.addEventListener('online', () => {
   network();
