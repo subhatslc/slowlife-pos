@@ -50,3 +50,13 @@ dialog form[method=dialog]{display:flex;justify-content:end;gap:.5rem;margin-top
 
 .settings{max-width:32rem}
 #password-result{margin:0}
+
+.table-wrap{overflow-x:auto;background:#fffdf6;border:1px solid var(--line);border-radius:12px;margin-bottom:1.25rem}
+#cashier-totals{width:100%;border-collapse:collapse;font-size:.92rem}
+#cashier-totals th,#cashier-totals td{padding:.55rem .75rem;text-align:right;white-space:nowrap;border-bottom:1px solid var(--line)}
+#cashier-totals th:first-child,#cashier-totals td:first-child{text-align:left}
+#cashier-totals tbody tr:last-child td{border-bottom:0}
+#cashier-totals th{font-size:.8rem;color:var(--muted);font-weight:600}
+#add-cashier{grid-template-columns:repeat(auto-fit,minmax(180px,1fr));align-items:end;margin-bottom:.6rem}
+#cashier-list .inactive strong{opacity:.6}
+#cashiers h2+p{margin-top:0}
