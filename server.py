@@ -15,7 +15,7 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 ROOT = Path(__file__).resolve().parent
 INDIA = timezone(timedelta(hours=5, minutes=30))
@@ -105,7 +105,17 @@ class Ledger:
                 CREATE INDEX IF NOT EXISTS refunds_day ON refunds(day);
                 CREATE INDEX IF NOT EXISTS refunds_sale ON refunds(sale_id);
                 CREATE INDEX IF NOT EXISTS sales_device ON sales(device);
+                CREATE TABLE IF NOT EXISTS cashiers (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    salt BLOB NOT NULL, digest BLOB NOT NULL, active INTEGER NOT NULL DEFAULT 1
+                );
             """)
+            # Older versions had one shared cashier password. Keep it working as a cashier named "Cashier".
+            legacy = db.execute("SELECT salt, digest FROM credentials WHERE role='cashier'").fetchone()
+            if legacy:
+                if not db.execute("SELECT 1 FROM cashiers").fetchone():
+                    db.execute("INSERT INTO cashiers (id, name, salt, digest) VALUES (?, 'Cashier', ?, ?)", (str(uuid4()), *legacy))
+                db.execute("DELETE FROM credentials WHERE role='cashier'")
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
@@ -113,6 +123,31 @@ class Ledger:
     def credentials(self):
         with self.connect() as db:
             return {role: (salt, digest) for role, salt, digest in db.execute("SELECT role, salt, digest FROM credentials")}
+
+    def cashiers(self):
+        with self.connect() as db:
+            return [
+                {"id": id_, "name": name, "active": bool(active), "secret": (salt, digest)}
+                for id_, name, salt, digest, active in db.execute("SELECT id, name, salt, digest, active FROM cashiers ORDER BY name")
+            ]
+
+    def add_cashier(self, name, password):
+        salt = secrets.token_bytes(16)
+        cashier_id = str(uuid4())
+        try:
+            with self.connect() as db:
+                db.execute("INSERT INTO cashiers (id, name, salt, digest) VALUES (?, ?, ?, ?)", (cashier_id, name, salt, password_hash(password, salt)))
+        except sqlite3.IntegrityError:
+            raise ClientError(409, "A cashier with that name already exists.")
+        return cashier_id
+
+    def update_cashier(self, cashier_id, *, password=None, active=None):
+        with self.connect() as db:
+            if password is not None:
+                salt = secrets.token_bytes(16)
+                db.execute("UPDATE cashiers SET salt=?, digest=? WHERE id=?", (salt, password_hash(password, salt), cashier_id))
+            if active is not None:
+                db.execute("UPDATE cashiers SET active=? WHERE id=?", (int(active), cashier_id))
 
     def save_passwords(self, passwords, *, initialize=False):
         credentials = {}
@@ -133,7 +168,9 @@ class Ledger:
                 sale["id"], sale["device"], self.day(sale["time"]), payload,
             ))
             existing, = db.execute("SELECT payload FROM sales WHERE id=?", (sale["id"],)).fetchone()
-            if existing != payload:
+            # A queued sale can be re-sent after another cashier signs in, so compare without the cashier stamp.
+            unstamped = lambda record: {key: value for key, value in record.items() if key != "cashier"}
+            if unstamped(json.loads(existing)) != unstamped(sale):
                 raise ClientError(409, "Receipt ID already belongs to another sale.")
 
     @staticmethod
@@ -209,6 +246,19 @@ class POSServer(ThreadingHTTPServer):
         self.lock = threading.Lock()
 
 
+def clean_name(value):
+    require(isinstance(value, str), "Enter the cashier name.")
+    name = " ".join(value.split())
+    require(0 < len(name) <= 40, "Enter a cashier name of up to 40 characters.")
+    return name
+
+
+def clean_password(value):
+    require(isinstance(value, str) and value.strip(), "Enter a nonblank password.")
+    require(len(value) <= 200, "Use a password of up to 200 characters.")
+    return value
+
+
 class Handler(BaseHTTPRequestHandler):
     def send_bytes(self, code, data, content_type, cookie=None):
         self.send_response(code)
@@ -227,6 +277,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_bytes(status, json.dumps(data).encode(), "application/json", cookie)
 
     def session(self):
+        """Return the cookie token and the signed-in user ({role, id, name}) or None."""
         jar = SimpleCookie()
         try:
             jar.load(self.headers.get("Cookie", ""))
@@ -234,11 +285,11 @@ class Handler(BaseHTTPRequestHandler):
             return "", None
         token = jar["pos_session"].value if "pos_session" in jar else ""
         with self.server.lock:
-            role, expires = self.server.sessions.get(token, (None, 0))
-            if expires <= time.monotonic():
+            entry = self.server.sessions.get(token)
+            if entry is None or entry["expires"] <= time.monotonic():
                 self.server.sessions.pop(token, None)
                 return token, None
-        return token, role
+            return token, {key: entry[key] for key in ("role", "id", "name")}
 
     def cookie(self, token, age):
         local = self.headers.get("Host") in (f"localhost:{self.server.server_port}", f"127.0.0.1:{self.server.server_port}")
@@ -257,44 +308,93 @@ class Handler(BaseHTTPRequestHandler):
         require(isinstance(body, dict))
         return body
 
-    def check_password(self, role, password, attempt_key, now, error_status=401):
+    def check_password(self, secret, password, attempt_key, now, error_status=401, message="Incorrect password."):
         attempts = [entry for entry in self.server.attempts.get(attempt_key, []) if entry > now - 60]
         if len(attempts) >= 10:
             raise ClientError(429, "Too many attempts. Try again in a minute.")
-        if not verify_password(password, self.server.passwords[role]):
+        if secret is None or not verify_password(password, secret):
             self.server.attempts[attempt_key] = attempts + [now]
-            raise ClientError(error_status, "Incorrect password.")
+            raise ClientError(error_status, message)
         self.server.attempts.pop(attempt_key, None)
 
     def login(self, body, old_token):
         role, password = body.get("role"), body.get("password")
         require(role in ROLES and isinstance(password, str))
+        if role == "admin":
+            user, secret, key, message = {"id": "admin", "name": "Admin"}, None, "admin", "Incorrect password."
+        else:
+            name = clean_name(body.get("name"))
+            match = next((c for c in self.server.ledger.cashiers() if c["active"] and c["name"].lower() == name.lower()), None)
+            user = match and {"id": match["id"], "name": match["name"]}
+            secret, key, message = match and match["secret"], "cashier:" + name.lower(), "Incorrect cashier name or password."
         with self.server.lock:
             now = time.monotonic()
-            self.check_password(role, password, role, now)
-            self.server.sessions = {key: value for key, value in self.server.sessions.items() if value[1] > now and key != old_token}
+            if role == "admin":
+                secret = self.server.passwords["admin"]
+            self.check_password(secret, password, key, now, message=message)
+            self.server.sessions = {k: v for k, v in self.server.sessions.items() if v["expires"] > now and k != old_token}
             token = secrets.token_urlsafe(32)
-            self.server.sessions[token] = (role, now + SESSION_DURATION)
-        self.reply({"role": role}, cookie=self.cookie(token, SESSION_DURATION))
+            self.server.sessions[token] = {"role": role, **user, "expires": now + SESSION_DURATION}
+        self.reply({"role": role, **user}, cookie=self.cookie(token, SESSION_DURATION))
 
-    def change_password(self, body, token):
-        current, role, password = (body.get(key) for key in ("currentPassword", "role", "newPassword"))
-        require(isinstance(current, str) and role in ROLES)
-        require(isinstance(password, str) and password.strip(), "Enter a nonblank new password.")
-        other_role = "cashier" if role == "admin" else "admin"
+    def end_sessions(self, keep, user_id):
         with self.server.lock:
-            now = time.monotonic()
-            active_role, expires = self.server.sessions.get(token, (None, 0))
-            if active_role != "admin" or expires <= now:
-                raise ClientError(401, "Sign in again as admin.")
-            self.check_password("admin", current, "change-password", now, error_status=400)
-            if verify_password(password, self.server.passwords[other_role]):
-                raise ClientError(400, "Use different passwords for admin and cashier.")
-            self.server.passwords.update(self.server.ledger.save_passwords({role: password}))
-            self.server.sessions = {
-                key: value for key, value in self.server.sessions.items() if key == token or value[0] != role
-            }
+            self.server.sessions = {k: v for k, v in self.server.sessions.items() if k == keep or v["id"] != user_id}
+
+    def confirm_admin(self, body, now_key):
+        current = body.get("currentPassword")
+        require(isinstance(current, str), "Enter the current admin password.")
+        with self.server.lock:
+            self.check_password(self.server.passwords["admin"], current, now_key, time.monotonic(), error_status=400,
+                                message="Incorrect admin password.")
+
+    def change_admin_password(self, body, token):
+        password = clean_password(body.get("newPassword"))
+        self.confirm_admin(body, "change-password")
+        with self.server.lock:
+            self.server.passwords.update(self.server.ledger.save_passwords({"admin": password}))
+        self.end_sessions(token, "admin")
         self.reply({})
+
+    def find_cashier(self, cashier_id):
+        match = next((c for c in self.server.ledger.cashiers() if c["id"] == cashier_id), None)
+        if match is None:
+            raise ClientError(404, "Cashier not found.")
+        return match
+
+    def not_admin_password(self, password):
+        if verify_password(password, self.server.passwords["admin"]):
+            raise ClientError(400, "Use a cashier password that is different from the admin password.")
+
+    def save_cashier(self, body):
+        """Add a cashier, or for an existing id reset the password and/or turn the account on or off."""
+        cashier_id = body.get("id")
+        if cashier_id is None:
+            name, password = clean_name(body.get("name")), clean_password(body.get("password"))
+            self.not_admin_password(password)
+            return self.reply({"id": self.server.ledger.add_cashier(name, password)})
+        cashier = self.find_cashier(uuid(cashier_id))
+        password, active = body.get("password"), body.get("active")
+        require(active is None or type(active) is bool)
+        if password is not None:
+            password = clean_password(password)
+            self.not_admin_password(password)
+        require(password is not None or active is not None)
+        self.server.ledger.update_cashier(cashier["id"], password=password, active=active)
+        if password is not None or active is False:
+            self.end_sessions(None, cashier["id"])
+        self.reply({})
+
+    def stamp(self, sale, body, user):
+        """Credit the sale to the cashier who rang it up, even if it uploads later under another sign-in."""
+        claimed = body.get("cashierId")
+        known = {c["id"]: c["name"] for c in self.server.ledger.cashiers()}
+        known["admin"] = "Admin"
+        if isinstance(claimed, str) and claimed in known:
+            sale["cashier"] = {"id": claimed, "name": known[claimed]}
+        else:
+            sale["cashier"] = {"id": user["id"], "name": user["name"]}
+        return sale
 
     def route(self):
         url = urlsplit(self.path)
@@ -304,10 +404,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise ClientError(404, "File unavailable.")
             self.send_bytes(200, path.read_bytes(), MIME[path.suffix] + "; charset=utf-8")
             return
-        token, role = self.session()
+        token, user = self.session()
+        role = user and user["role"]
         action = self.command, url.path
         if action == ("GET", "/api/session"):
-            return self.reply({"role": role})
+            return self.reply(user or {"role": None})
         if action == ("POST", "/api/login"):
             return self.login(self.read_body(), token)
         if action == ("POST", "/api/logout"):
@@ -319,17 +420,23 @@ class Handler(BaseHTTPRequestHandler):
             raise ClientError(404, "Page unavailable.")
         if role is None:
             raise ClientError(401, "Sign in to continue.")
-        protected = (("GET", "/api/sales"), ("POST", "/api/refunds"), ("POST", "/api/passwords"))
+        protected = (("GET", "/api/sales"), ("POST", "/api/refunds"), ("POST", "/api/passwords"),
+                     ("GET", "/api/cashiers"), ("POST", "/api/cashiers"))
         if action in protected and role != "admin":
             raise ClientError(403, "Admin access required.")
         if action == ("POST", "/api/passwords"):
-            return self.change_password(self.read_body(), token)
+            return self.change_admin_password(self.read_body(), token)
+        if action == ("GET", "/api/cashiers"):
+            return self.reply([{k: c[k] for k in ("id", "name", "active")} for c in self.server.ledger.cashiers()])
+        if action == ("POST", "/api/cashiers"):
+            return self.save_cashier(self.read_body())
         if action == ("GET", "/api/sales"):
             day = parse_qs(url.query).get("day", [""])[0]
             require(re.fullmatch(r"\d{4}-\d{2}-\d{2}", day))
             return self.reply(self.server.ledger.history(day))
         if action == ("POST", "/api/sales"):
-            self.server.ledger.add(normalized_sale(self.read_body()))
+            body = self.read_body()
+            self.server.ledger.add(self.stamp(normalized_sale(body), body, user))
             return self.reply({})
         if action == ("POST", "/api/refunds"):
             self.server.ledger.refund(self.read_body())
@@ -364,18 +471,20 @@ def main():
     args = cli.parse_args()
     args.db.parent.mkdir(parents=True, exist_ok=True)
     ledger = Ledger(args.db)
-    credentials = ledger.credentials()
-    if not credentials:
-        passwords = {
-            role: os.environ.get(f"POS_{role.upper()}_PASSWORD") or getpass.getpass(f"Set {role} password: ")
-            for role in ROLES
-        }
-        if len(set(passwords.values())) != len(ROLES) or any(not value.strip() for value in passwords.values()):
-            cli.error("Enter a different, nonblank password for each role.")
-        ledger.save_passwords(passwords, initialize=True)
-        del passwords
-    elif set(credentials) != set(ROLES):
-        cli.error("The saved password setup is incomplete.")
+    if "admin" not in ledger.credentials():
+        admin = os.environ.get("POS_ADMIN_PASSWORD") or getpass.getpass("Set admin password: ")
+        if not admin.strip():
+            cli.error("Enter a nonblank admin password.")
+        ledger.save_passwords({"admin": admin}, initialize=True)
+    if not ledger.cashiers():
+        name = os.environ.get("POS_CASHIER_NAME") or input("First cashier's name: ")
+        cashier = os.environ.get("POS_CASHIER_PASSWORD") or getpass.getpass(f"Set password for {name.strip()}: ")
+        if verify_password(cashier, ledger.credentials()["admin"]):
+            cli.error("Use a cashier password that is different from the admin password.")
+        try:
+            ledger.add_cashier(clean_name(name), clean_password(cashier))
+        except ClientError as error:
+            cli.error(str(error))
     with POSServer(args.port, ledger) as server:
         print(f"Slow Life Co. POS is running at http://127.0.0.1:{args.port}", flush=True)
         try:

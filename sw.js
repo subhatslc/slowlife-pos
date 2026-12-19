@@ -1,4 +1,4 @@
-const cacheName = 'slowlife-pos-v5';
+const cacheName = 'slowlife-pos-v6';
 const assets = ['./', './index.html', './style.css', './app.js', './store.js', './register.js', './scanner.js'];
 const decoder = './node_modules/@zxing/library/umd/index.min.js';
 self.addEventListener('install', event => event.waitUntil((async () => {

@@ -9,12 +9,19 @@ const money = amount => currency.format(amount / 100);
 const date = timestamp => indiaDate.format(new Date(timestamp));
 const identity = () => ({ id: crypto.randomUUID(), time: new Date().toISOString() });
 const receiptNumber = sale => 'TSLC-' + sale.id.toUpperCase();
+// Sales from before named cashiers have no stamp and are grouped as Unassigned.
+const cashierOf = sale => ({
+  id: sale.cashier?.id ?? sale.cashierId ?? 'unassigned',
+  name: sale.cashier?.name ?? sale.cashierName ?? 'Unassigned',
+});
 const bill = byId('bill');
 const cart = new Map();
 let state;
 let returnSaleId;
 let refundId;
 let role;
+let user;
+let cashierList = [];
 let dashboardSales = [];
 let reportRequest = 0;
 let syncing = false;
@@ -52,9 +59,10 @@ function clearDashboard() {
 }
 
 function setRole(next) {
-  role = next;
+  user = next?.role ? next : null;
+  role = user?.role;
   clearDashboard();
-  for (const id of ['receipt-dialog', 'return-dialog', 'scanner-dialog']) {
+  for (const id of ['receipt-dialog', 'return-dialog', 'scanner-dialog', 'cashier-password-dialog']) {
     if (byId(id).open) byId(id).close();
   }
   byId('receipt').replaceChildren();
@@ -62,7 +70,7 @@ function setRole(next) {
   byId('login').hidden = !!role;
   byId('register').hidden = !role;
   byId('sign-out').hidden = !role;
-  byId('session-label').textContent = role === 'admin' ? 'Admin' : role === 'cashier' ? 'Cashier' : '';
+  byId('session-label').textContent = role === 'admin' ? 'Signed in as Admin' : role === 'cashier' ? 'Cashier: ' + user.name : '';
   for (const tab of document.querySelectorAll('[data-admin]')) tab.hidden = role !== 'admin';
   cart.clear();
   bill.reset();
@@ -78,9 +86,10 @@ async function loadDashboard() {
   const day = byId('report-date').value;
   if (!day) return;
   try {
-    const sales = await api('sales?' + new URLSearchParams({ day }));
+    const [sales, cashiers] = await Promise.all([api('sales?' + new URLSearchParams({ day })), api('cashiers')]);
     if (request !== reportRequest || role !== 'admin') return;
     dashboardSales = sales;
+    cashierList = cashiers;
     renderSales();
     byId('export').disabled = false;
   } catch (error) {
@@ -230,15 +239,55 @@ function renderStock() {
   }));
 }
 
-function entries() {
+function entries(cashierFilter = byId('report-cashier').value) {
   return dashboardSales.flatMap(sale => [
-    { ...sale, type: 'Sale', reference: receiptNumber(sale) },
-    ...sale.returns.map(refund => ({ ...refund, total: -refund.total, type: 'Return', reference: receiptNumber(sale), payment: sale.payment })),
+    { ...sale, type: 'Sale', reference: receiptNumber(sale), cashier: cashierOf(sale) },
+    // A return counts against the cashier who made the original sale.
+    ...sale.returns.map(refund => ({ ...refund, total: -refund.total, type: 'Return', reference: receiptNumber(sale), payment: sale.payment, cashier: cashierOf(sale) })),
   ]).filter(entry => date(entry.time) === byId('report-date').value)
+    .filter(entry => !cashierFilter || entry.cashier.id === cashierFilter)
     .sort((a, b) => b.time.localeCompare(a.time));
 }
 
+function renderCashierFilter(all) {
+  const select = byId('report-cashier');
+  const chosen = select.value;
+  const names = new Map(cashierList.map(cashier => [cashier.id, cashier.name]));
+  for (const entry of all) names.set(entry.cashier.id, entry.cashier.name);
+  const options = [...names].sort((a, b) => a[1].localeCompare(b[1]));
+  select.replaceChildren(new Option('All cashiers', ''), ...options.map(([id, name]) => new Option(name, id)));
+  select.value = names.has(chosen) ? chosen : '';
+}
+
+function renderCashierTotals(all) {
+  const groups = new Map();
+  for (const entry of all) {
+    const group = groups.get(entry.cashier.id) ?? { name: entry.cashier.name, count: 0, gross: 0, refunds: 0, Cash: 0, UPI: 0, Card: 0 };
+    if (entry.type === 'Sale') { group.count++; group.gross += entry.total; } else group.refunds -= entry.total;
+    group[entry.payment] += entry.total;
+    groups.set(entry.cashier.id, group);
+  }
+  const rows = [...groups.values()].sort((a, b) => (b.gross - b.refunds) - (a.gross - a.refunds));
+  byId('cashier-totals').tBodies[0].replaceChildren(...rows.map(group => {
+    const row = element('tr');
+    for (const value of [group.name, String(group.count), money(group.gross), money(group.refunds), money(group.gross - group.refunds), money(group.Cash), money(group.UPI), money(group.Card)]) {
+      row.append(element('td', value));
+    }
+    return row;
+  }));
+  if (!rows.length) {
+    const cell = element('td', 'No sales on this date.');
+    cell.colSpan = 8;
+    const row = element('tr');
+    row.append(cell);
+    byId('cashier-totals').tBodies[0].append(row);
+  }
+}
+
 function renderSales() {
+  const all = entries('');
+  renderCashierFilter(all);
+  renderCashierTotals(all);
   const daily = entries();
   const totals = ['Cash', 'UPI', 'Card'].map(method => [method, daily.filter(entry => entry.payment === method).reduce((sum, entry) => sum + entry.total, 0)]);
   totals.unshift(['Net sales', totals.reduce((sum, [, value]) => sum + value, 0)]);
@@ -249,7 +298,7 @@ function renderSales() {
   }));
   byId('history').replaceChildren(...daily.map(entry => {
     const row = element('article', undefined, 'row');
-    row.append(element('strong', entry.type + ' · ' + money(entry.total)), element('small', entry.reference + ' · ' + entry.payment));
+    row.append(element('strong', entry.type + ' · ' + money(entry.total)), element('small', entry.reference + ' · ' + entry.payment + ' · ' + entry.cashier.name));
     if (entry.type === 'Sale') row.append(button('Receipt', () => receipt(entry, true)));
     return row;
   }));
@@ -262,7 +311,7 @@ function receipt(sale, allowReturn = false) {
   for (const item of sale.items) {
     panel.append(element('p', item.quantity + ' × ' + item.name + ' · ' + money(item.price * item.quantity)));
   }
-  panel.append(element('p', 'Discount ' + money(sale.discount)), element('strong', 'Paid ' + money(sale.total) + ' by ' + sale.payment));
+  panel.append(element('p', 'Discount ' + money(sale.discount)), element('strong', 'Paid ' + money(sale.total) + ' by ' + sale.payment), element('p', 'Served by ' + cashierOf(sale).name));
   if (sale.returns.length) panel.append(element('p', 'Refunded ' + money(sale.returns.reduce((sum, refund) => sum + refund.total, 0))));
   panel.append(element('p', 'Payment receipt only. Tax invoice is issued separately if applicable.'));
   if (allowReturn && role === 'admin' && sale.items.some(item => sale.returns.flatMap(refund => refund.items).filter(line => line.sku === item.sku).reduce((sum, line) => sum + line.quantity, 0) < item.quantity)) {
@@ -317,6 +366,7 @@ for (const tab of document.querySelectorAll('nav button')) {
     selectView(view);
     if (view === 'sales') await loadDashboard();
     else clearDashboard();
+    if (view === 'cashiers') await loadCashiers();
   }));
 }
 
@@ -324,9 +374,12 @@ byId('login-form').addEventListener('submit', event => {
   event.preventDefault();
   const form = event.currentTarget;
   run(async () => {
-    const data = await api('login', { role: form.elements.role.value, password: form.elements.password.value });
+    const body = { role: form.elements.role.value, password: form.elements.password.value };
+    if (body.role === 'cashier') body.name = form.elements.name.value;
+    const data = await api('login', body);
     form.reset();
-    setRole(data.role);
+    toggleLoginName();
+    setRole(data);
     await syncRegister();
   });
 });
@@ -338,7 +391,6 @@ byId('password-form').addEventListener('submit', async event => {
   status.textContent = '';
   const currentPassword = form.elements.currentPassword.value;
   const newPassword = form.elements.newPassword.value;
-  const target = form.elements.role.value;
   if (newPassword !== form.elements.confirmPassword.value) {
     status.textContent = 'The new passwords do not match.';
     return;
@@ -347,9 +399,9 @@ byId('password-form').addEventListener('submit', async event => {
   form.dataset.saving = 'true';
   submit.disabled = true;
   try {
-    await api('passwords', { role: target, currentPassword, newPassword });
+    await api('passwords', { currentPassword, newPassword });
     form.reset();
-    status.textContent = (target === 'admin' ? 'Admin' : 'Cashier') + ' password saved.';
+    status.textContent = 'Admin password saved. Other admin sessions must sign in again.';
   } catch (error) {
     if (error.status === 401 || error.status === 403) {
       setRole(null);
@@ -383,7 +435,8 @@ bill.addEventListener('submit', event => {
   bill.dataset.saving = 'true';
   run(async () => {
     try {
-      const key = identity();
+      // Stamp the cashier now so a sale queued offline is still credited to them after a shift change.
+      const key = { ...identity(), cashierId: user.id, cashierName: user.name };
       const payment = bill.elements.payment.value;
       const discount = paise(bill.elements.discount.value);
       const confirmed = bill.elements.confirmed.checked;
@@ -455,19 +508,96 @@ byId('return-dialog').addEventListener('close', () => byId('return-error')?.remo
 byId('print').addEventListener('click', () => window.print());
 byId('report-date').value = date(Date.now());
 byId('report-date').addEventListener('change', () => run(loadDashboard));
+byId('report-cashier').addEventListener('change', () => run(async () => renderSales()));
 byId('refresh-sales').addEventListener('click', () => run(loadDashboard));
 byId('export').addEventListener('click', () => run(() => {
   if (role !== 'admin' || byId('export').disabled) return;
-  const rows = [['Date and time (UTC)', 'Transaction', 'Receipt', 'Type', 'Payment', 'Amount INR']];
-  for (const entry of entries()) rows.push([entry.time, entry.id, entry.reference, entry.type, entry.payment, (entry.total / 100).toFixed(2)]);
+  const rows = [['Date and time (UTC)', 'Transaction', 'Receipt', 'Type', 'Payment', 'Cashier', 'Amount INR']];
+  for (const entry of entries()) rows.push([entry.time, entry.id, entry.reference, entry.type, entry.payment, entry.cashier.name, (entry.total / 100).toFixed(2)]);
   const csv = rows.map(row => row.map(value => '"' + String(value).replaceAll('"', '""') + '"').join(',')).join('\r\n');
   const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
   const link = element('a');
   link.href = url;
-  link.download = 'TSLC-sales-' + byId('report-date').value + '.csv';
+  const cashier = byId('report-cashier');
+  const suffix = cashier.value ? '-' + cashier.selectedOptions[0].text.replace(/[^\p{L}\p{N}]+/gu, '-') : '';
+  link.download = 'TSLC-sales-' + byId('report-date').value + suffix + '.csv';
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }));
+
+function toggleLoginName() {
+  const cashier = byId('login-form').elements.role.value === 'cashier';
+  byId('login-name').hidden = !cashier;
+  byId('login-form').elements.name.required = cashier;
+}
+byId('login-form').elements.role.addEventListener('change', toggleLoginName);
+toggleLoginName();
+
+async function loadCashiers() {
+  if (role !== 'admin') return;
+  try {
+    cashierList = await api('cashiers');
+  } catch (error) {
+    if (error.status === 401 || error.status === 403) setRole(null);
+    throw error;
+  }
+  if (role !== 'admin') return;
+  byId('cashier-list').replaceChildren(...cashierList.map(cashier => {
+    const row = element('article', undefined, 'row');
+    const label = element('div');
+    label.append(element('strong', cashier.name), element('small', cashier.active ? ' · Active' : ' · Turned off — cannot sign in'));
+    const controls = element('div', undefined, 'controls');
+    controls.append(
+      button('Reset password', () => startCashierPassword(cashier)),
+      button(cashier.active ? 'Turn off' : 'Turn on', async () => {
+        await api('cashiers', { id: cashier.id, active: !cashier.active });
+        byId('notice').textContent = cashier.name + (cashier.active ? ' can no longer sign in. Their past sales are kept.' : ' can sign in again.');
+        await loadCashiers();
+      }),
+    );
+    row.append(label, controls);
+    if (!cashier.active) row.classList.add('inactive');
+    return row;
+  }));
+  if (!cashierList.length) byId('cashier-list').append(element('p', 'No cashiers yet.'));
+}
+
+let passwordCashier;
+function startCashierPassword(cashier) {
+  passwordCashier = cashier;
+  byId('cashier-password-form').reset();
+  byId('cashier-password-error').textContent = '';
+  byId('cashier-password-for').textContent = 'New password for ' + cashier.name + '. They will be signed out on other devices.';
+  byId('cashier-password-dialog').showModal();
+}
+byId('cancel-cashier-password').addEventListener('click', () => byId('cashier-password-dialog').close());
+byId('cashier-password-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const alert = byId('cashier-password-error');
+  if (form.elements.password.value !== form.elements.confirm.value) {
+    alert.textContent = 'The new passwords do not match.';
+    return;
+  }
+  try {
+    await api('cashiers', { id: passwordCashier.id, password: form.elements.password.value });
+    byId('cashier-password-dialog').close();
+    byId('notice').textContent = 'Password saved for ' + passwordCashier.name + '.';
+  } catch (error) {
+    alert.textContent = error.message;
+  }
+});
+byId('add-cashier').addEventListener('submit', event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  run(async () => {
+    const name = form.elements.name.value.trim();
+    await api('cashiers', { name, password: form.elements.password.value });
+    form.reset();
+    byId('notice').textContent = name + ' added. They can now sign in as a cashier with their name and password.';
+    await loadCashiers();
+  });
+});
 const network = () => { byId('network').textContent = navigator.onLine ? 'Online' : 'Offline'; };
 window.addEventListener('online', () => {
   network();
@@ -490,6 +620,6 @@ if ('serviceWorker' in navigator) {
 await run(async () => {
   await refresh();
   const session = await api('session');
-  setRole(session.role);
+  setRole(session);
   void syncRegister();
 });

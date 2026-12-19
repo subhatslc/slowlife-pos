@@ -8,26 +8,41 @@ First milestone for a private POS. Start with a single device and sample data.
    installed decoder where native scanning is unavailable.
 2. Stop the old `py -m http.server` with Ctrl+C. Run `py server.py` instead.
    On macOS or Linux use `python3 server.py`.
-3. On the first run with a new or previously unconfigured ledger, enter
-   different, nonblank admin and cashier passwords when prompted.
-   Passwords are not echoed. The server can also read
-   `POS_ADMIN_PASSWORD` and `POS_CASHIER_PASSWORD` from its environment
-   for this first setup.
+3. On the first run with a new ledger, enter an admin password, then the
+   first cashier's name and password when prompted. Passwords are not
+   echoed. The server can also read `POS_ADMIN_PASSWORD`,
+   `POS_CASHIER_NAME` and `POS_CASHIER_PASSWORD` from its environment
+   for this first setup. An existing ledger with the old shared cashier
+   password keeps working: that login becomes a cashier named **Cashier**.
 4. Open `http://127.0.0.1:8765/`. For phone access, point your protected HTTPS
    tunnel at port 8765 and keep the POS server running. Use the same running
    server on both devices. After an upgrade, close old POS tabs and reopen
    the app. A reload may be needed for the new offline cache.
 
 Choose **Admin** at sign-in to see the **Admin dashboard**, daily payment
-totals, receipts, refunds and CSV export. Choose **Cashier** for checkout,
-camera scanning, and local stall stock. Cashier accounts cannot read sales
-history or submit refunds on the server.
+totals, receipts, refunds and CSV export. Choose **Cashier**, then type your
+own name and password, for checkout, camera scanning, and local stall stock.
+Cashier accounts cannot read sales history or submit refunds on the server.
 
-Admins can open **Password settings** to change either role's password.
-Enter the current admin password, select the role, and confirm the new password.
-The server saves salted password hashes in the ledger. Other sessions for the
-changed role must sign in again. Keep the SQLite file when restarting the server
-to retain your configured passwords.
+## Multiple cashiers
+
+Each cashier has their own name and password. Admins add cashiers under
+**Cashiers**, and can reset a cashier's password or turn the account off
+(their past sales are kept). Several cashiers can be signed in at once on
+different phones or computers using the same server; on a shared device,
+sign out between shifts.
+
+Every sale is stamped with the cashier who rang it up, and the receipt shows
+"Served by". A sale queued offline stays credited to that cashier even if it
+uploads after someone else signs in. The **Admin dashboard** has a
+**By cashier** table (sales count, gross, refunds, net and payment split)
+and a cashier filter for the totals, transaction list and CSV export. A return
+counts against the cashier who made the original sale. Sales recorded before
+this update show as **Unassigned**.
+
+Admins can open **Admin password** to change the admin password. The server
+saves salted password hashes in the ledger. Keep the SQLite file when
+restarting the server to retain your configured passwords and cashiers.
 
 New sales are queued on the billing device and sent to the shared ledger.
 Keep the app open after reconnecting and sign in again if the session expired.
@@ -83,5 +98,5 @@ same controls to returns with and without restocking.
 Zoho Inventory owns stock. The existing Zoho sync updates the Master Sheet and
 Shopify. Verify Shopify receives online-available stock only before issuing
 offline stall allocations. Keep walk-away stall receipts out of Shiprocket.
-Add named staff accounts, backups, approved GST settings, and a tested
+Add backups, approved GST settings, and a tested
 multi-device allocation model before live use.
