@@ -524,35 +524,60 @@ def now():
 
 
 
-def setup(config_path):
-    """Interactive one-time setup: turn a Self Client code into saved settings."""
+def find_customers(client, text):
+    """Search by name; Zoho's search_text also matches notes, so keep customers whose name matches."""
+    found = {}
+    for params in ({"search_text": text}, {"contact_name_contains": text}):
+        try:
+            contacts = client.call("GET", "/contacts", {**params, "filter_by": "Status.Active"}).get("contacts", [])
+        except ZohoError:
+            continue
+        for contact in contacts:
+            if contact.get("contact_type", "customer") == "customer":
+                found[str(contact["contact_id"])] = contact.get("contact_name") or contact.get("company_name") or str(contact["contact_id"])
+    words = text.lower().split()
+    named = {cid: name for cid, name in found.items() if all(word in name.lower() for word in words)}
+    return sorted((named or found).items(), key=lambda entry: entry[1].lower())
+
+
+def setup(config_path, ask=input):
+    """Interactive one-time setup: turn a Self Client code into saved settings.
+
+    The Zoho sign-in is saved as soon as it works, so if a later step stops (for example the
+    walk-in customer does not exist yet), running setup again does not need a new code.
+    """
+    path = Path(config_path)
+    saved = json.loads(path.read_text()) if path.is_file() else {}
     print("Zoho Inventory setup for the stall POS\n")
-    print("1. Open https://api-console.zoho.in, choose Add Client -> Self Client -> Create.")
-    print("2. Copy the Client ID and Client Secret into the prompts below.")
-    print("3. On the Generate Code tab enter the scope  ZohoInventory.FullAccess.all")
-    print("   choose 10 minutes, add a description, click Create and copy the code.\n")
-    client_id = input("Client ID: ").strip()
-    client_secret = input("Client Secret: ").strip()
-    code = input("Generated code: ").strip()
-    accounts = INDIA_ACCOUNTS
-    query = urllib.parse.urlencode({"grant_type": "authorization_code", "client_id": client_id,
-                                    "client_secret": client_secret, "code": code})
-    client = ZohoClient({}, min_interval=0)
-    tokens = client.send(urllib.request.Request(accounts + "/oauth/v2/token?" + query, method="POST"))
-    if "refresh_token" not in tokens:
-        raise SystemExit("Zoho did not accept the code: " + str(tokens.get("error", tokens)) +
-                         "\nCodes expire after the time you chose. Generate a new one and run setup again.")
-    config = {"client_id": client_id, "client_secret": client_secret, "refresh_token": tokens["refresh_token"],
-              "accounts_url": accounts, "api_url": tokens.get("api_domain", INDIA_API), "organization_id": "x"}
+    if saved.get("refresh_token") and ask("A Zoho sign-in is already saved. Use it? (y/n): ").strip().lower() != "n":
+        config = saved
+    else:
+        print("1. Open https://api-console.zoho.in, choose Add Client -> Self Client -> Create.")
+        print("2. Copy the Client ID and Client Secret into the prompts below.")
+        print("3. On the Generate Code tab enter the scope  ZohoInventory.FullAccess.all")
+        print("   choose 10 minutes, add a description, click Create and copy the code.\n")
+        client_id = ask("Client ID: ").strip()
+        client_secret = ask("Client Secret: ").strip()
+        code = ask("Generated code: ").strip()
+        query = urllib.parse.urlencode({"grant_type": "authorization_code", "client_id": client_id,
+                                        "client_secret": client_secret, "code": code})
+        tokens = ZohoClient({}, min_interval=0).send(urllib.request.Request(INDIA_ACCOUNTS + "/oauth/v2/token?" + query, method="POST"))
+        if "refresh_token" not in tokens:
+            raise SystemExit("Zoho did not accept the code: " + str(tokens.get("error", tokens)) +
+                             "\nCodes expire after the time you chose. Generate a new one and run setup again.")
+        config = {"client_id": client_id, "client_secret": client_secret, "refresh_token": tokens["refresh_token"],
+                  "accounts_url": INDIA_ACCOUNTS, "api_url": tokens.get("api_domain", INDIA_API)}
+        save_config(path, config)
+    config["organization_id"] = config.get("organization_id") or "x"
     client = ZohoClient(config, min_interval=0)
 
     def choose(label, options):
         for number, (_, name) in enumerate(options, 1):
             print(f"  {number}. {name}")
         while True:
-            answer = input(f"Choose the {label} (number): ").strip()
+            answer = ask(f"Choose the {label} (number): ").strip()
             if answer.isdigit() and 1 <= int(answer) <= len(options):
-                return options[int(answer) - 1][0]
+                return options[int(answer) - 1]
 
     organizations = client.send(urllib.request.Request(
         config["api_url"] + "/inventory/v1/organizations",
@@ -560,25 +585,42 @@ def setup(config_path):
     if not organizations:
         raise SystemExit("No Zoho Inventory organisation is available to this user.")
     print("\nOrganisations:")
-    config["organization_id"] = str(choose("organisation", [(o["organization_id"], o["name"]) for o in organizations]))
-    locations = client.call("GET", "/locations").get("locations", [])
-    print("\nLocations (choose the stall location):")
-    config["location_id"] = str(choose("stall location", [(l["location_id"], l["location_name"]) for l in locations]))
-    name = input("\nName of the Zoho customer used for stall sales (for example Stall walk-in customer): ").strip()
-    contacts = client.call("GET", "/contacts", {"contact_name_contains": name, "contact_type": "customer"}).get("contacts", [])
-    if not contacts:
-        raise SystemExit(f"No customer named like '{name}' was found. Create it in Zoho, then run setup again.")
-    config["customer_id"] = str(choose("customer", [(c["contact_id"], c["contact_name"]) for c in contacts]))
-    answer = input("\nDo your Zoho item selling prices already include GST? (y/n): ").strip().lower()
+    org_id, org_name = choose("organisation", [(str(o["organization_id"]), o["name"]) for o in organizations])
+    config["organization_id"] = org_id
+    locations = [(str(l["location_id"]), l["location_name"]) for l in client.call("GET", "/locations").get("locations", [])
+                 if l.get("status", "active") == "active"]
+    print("\nLocations. Choose where the stall sells from: a separate stall location, or your main location")
+    print("if you decided to sell from it directly.")
+    location_id, location_name = choose("stall location", locations)
+    config["location_id"] = location_id
+    save_config(path, config)
+    while True:
+        text = ask("\nName (or part of the name) of the Zoho customer used for stall sales, for example walk-in: ").strip()
+        customers = find_customers(client, text) if text else []
+        if customers:
+            print("Customers found:")
+            customer_id, customer_name = choose("customer", customers)
+            break
+        print(f"No active customer matching '{text}' was found in {org_name}.")
+        print("Try a shorter part of the name (for example walk or cash), or ask your Zoho admin to create")
+        print("the customer, then run setup again; your Zoho sign-in is saved, so no new code is needed.")
+        if ask("Search again? (y/n): ").strip().lower() == "n":
+            raise SystemExit("Setup paused. Run  py server.py --zoho-setup  again when the customer exists.")
+    config["customer_id"] = customer_id
+    answer = ask("\nDo your Zoho item selling prices already include GST? (y/n): ").strip().lower()
     config["prices_include_gst"] = answer != "n"
-    config["payment_modes"] = DEFAULT_PAYMENT_MODES
-    config["payment_accounts"] = {}
-    config["stock_refresh_minutes"] = 30
-    path = Path(config_path)
+    config.setdefault("payment_modes", DEFAULT_PAYMENT_MODES)
+    config.setdefault("payment_accounts", {})
+    config.setdefault("stock_refresh_minutes", 30)
+    save_config(path, config)
+    print(f"\nConnected to {org_name}. Stall location: {location_name}. Customer: {customer_name}.")
+    print(f"Settings saved to {path}. Keep this file private. Start the POS with: py server.py")
+
+
+def save_config(path, config):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(config, indent=2))
     try:
         path.chmod(0o600)
     except OSError:
         pass
-    print(f"\nSaved to {path}. Keep this file private. Start the POS with: py server.py")
