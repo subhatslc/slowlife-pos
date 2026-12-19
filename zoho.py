@@ -1,0 +1,448 @@
+"""Zoho Inventory connection for the stall POS.
+
+Zoho owns stock. The POS reads the stall location's stock from Zoho and turns each
+stall sale into a paid Zoho invoice for that location. Every step is safe to repeat:
+before creating an invoice the POS looks for one with the same receipt reference.
+"""
+import json
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+INDIA = timezone(timedelta(hours=5, minutes=30))
+INDIA_ACCOUNTS = "https://accounts.zoho.in"
+INDIA_API = "https://www.zohoapis.in"
+DEFAULT_PAYMENT_MODES = {"Cash": "Cash", "UPI": "Bank Transfer", "Card": "Credit Card"}
+FINISHED = ("paid", "skipped")
+MAX_ATTEMPTS = 6
+
+
+class ZohoError(Exception):
+    def __init__(self, message, *, retry=True):
+        self.retry = retry
+        super().__init__(message)
+
+
+def load_config(path):
+    """Read zoho.json. Returns None when the POS should run without Zoho."""
+    path = Path(path)
+    if not path.is_file():
+        return None
+    config = json.loads(path.read_text())
+    required = ("client_id", "client_secret", "refresh_token", "organization_id", "location_id", "customer_id")
+    missing = [key for key in required if not config.get(key)]
+    if missing:
+        raise SystemExit(f"{path} is missing: {', '.join(missing)}. Run: py server.py --zoho-setup")
+    config.setdefault("accounts_url", INDIA_ACCOUNTS)
+    config.setdefault("api_url", INDIA_API)
+    config.setdefault("prices_include_gst", True)
+    config.setdefault("payment_modes", DEFAULT_PAYMENT_MODES)
+    config.setdefault("payment_accounts", {})
+    config.setdefault("stock_refresh_minutes", 30)
+    return config
+
+
+class ZohoClient:
+    """Small Zoho Inventory API client: refreshes the access token and spaces out calls."""
+
+    def __init__(self, config, min_interval=0.7):
+        self.config = config
+        self.token = None
+        self.token_expires = 0
+        self.lock = threading.Lock()
+        self.min_interval = min_interval  # Zoho allows about 100 calls a minute per organisation.
+        self.last_call = 0
+
+    def access_token(self):
+        if self.token and time.monotonic() < self.token_expires:
+            return self.token
+        query = urllib.parse.urlencode({
+            "grant_type": "refresh_token", "refresh_token": self.config["refresh_token"],
+            "client_id": self.config["client_id"], "client_secret": self.config["client_secret"],
+        })
+        data = self.send(urllib.request.Request(self.config["accounts_url"] + "/oauth/v2/token?" + query, method="POST"))
+        if "access_token" not in data:
+            raise ZohoError("Zoho sign-in failed: " + str(data.get("error", "no access token")), retry=False)
+        self.token = data["access_token"]
+        self.token_expires = time.monotonic() + int(data.get("expires_in", 3600)) - 120
+        return self.token
+
+    def send(self, request):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.loads(response.read() or b"{}")
+        except urllib.error.HTTPError as error:
+            try:
+                body = json.loads(error.read() or b"{}")
+            except ValueError:
+                body = {}
+            message = body.get("message") or body.get("error") or f"HTTP {error.code}"
+            # 4xx other than rate limits and expired sign-ins will not fix themselves on retry.
+            retry = error.code in (401, 408, 429) or error.code >= 500
+            if error.code == 401:
+                self.token = None
+            raise ZohoError(f"Zoho: {message}", retry=retry) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            raise ZohoError(f"Zoho unreachable: {error}") from None
+
+    def call(self, method, path, params=None, body=None):
+        with self.lock:
+            wait = self.last_call + self.min_interval - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            self.last_call = time.monotonic()
+            query = {"organization_id": self.config["organization_id"], **(params or {})}
+            url = f"{self.config['api_url']}/inventory/v1{path}?{urllib.parse.urlencode(query)}"
+            data = None if body is None else json.dumps(body).encode()
+            request = urllib.request.Request(url, data=data, method=method, headers={
+                "Authorization": "Zoho-oauthtoken " + self.access_token(), "Content-Type": "application/json",
+            })
+            result = self.send(request)
+        if result.get("code", 0) != 0:
+            raise ZohoError("Zoho: " + str(result.get("message", "request failed")), retry=False)
+        return result
+
+    def pages(self, path, key, params=None):
+        page = 1
+        while True:
+            result = self.call("GET", path, {**(params or {}), "page": page, "per_page": 200})
+            yield from result.get(key, [])
+            if not result.get("page_context", {}).get("has_more_page"):
+                return
+            page += 1
+
+
+def paise(value):
+    return int(round(float(value or 0) * 100))
+
+
+def rupees(amount):
+    return round(amount / 100, 2)
+
+
+class ZohoSync:
+    """Keeps the stall catalog in step with Zoho and posts sales as paid invoices."""
+
+    def __init__(self, config, ledger, client=None):
+        self.config = config
+        self.ledger = ledger
+        self.client = client or ZohoClient(config)
+        self.wake = threading.Event()
+        self.stop = threading.Event()
+        self.full_refresh = threading.Event()
+        self.status = {"catalog": None, "catalog_error": None, "refreshing": False}
+        with ledger.connect() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS zoho_items (
+                    item_id TEXT PRIMARY KEY, name TEXT NOT NULL, sku TEXT NOT NULL, price INTEGER NOT NULL,
+                    stock INTEGER NOT NULL, barcode TEXT NOT NULL DEFAULT '', checked TEXT NOT NULL, active INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS zoho_sales (
+                    sale_id TEXT PRIMARY KEY, state TEXT NOT NULL, invoice_id TEXT, invoice_number TEXT,
+                    invoice_total INTEGER, payment_id TEXT, message TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+                    next_try REAL NOT NULL DEFAULT 0, posted TEXT
+                );
+                CREATE TABLE IF NOT EXISTS barcodes (item_id TEXT PRIMARY KEY, barcode TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            """)
+            # Only sales made after Zoho was connected go to Zoho; older ones were never in its stock.
+            db.execute("INSERT OR IGNORE INTO meta VALUES ('zoho_since', ?)", (now(),))
+
+    # ---- catalog -------------------------------------------------------------------------
+
+    def refresh_catalog(self, full):
+        """Read stall-location stock. A full refresh checks every item; otherwise only stall items."""
+        self.status["refreshing"] = True
+        try:
+            location = self.config["location_id"]
+            if full:
+                listed = [item for item in self.client.pages("/items", "items", {"filter_by": "Status.Active"})
+                          if item.get("product_type", "goods") == "goods" and item.get("sku")]
+                ids = [item["item_id"] for item in listed]
+            else:
+                with self.ledger.connect() as db:
+                    ids = [row[0] for row in db.execute("SELECT item_id FROM zoho_items WHERE active=1")]
+            for item_id in ids:
+                if self.stop.is_set():
+                    return
+                item = self.client.call("GET", f"/items/{item_id}")["item"]
+                stock = next((loc for loc in item.get("locations", []) if str(loc.get("location_id")) == str(location)), None)
+                quantity = int(float((stock or {}).get("location_stock_on_hand") or 0))
+                self.save_item(item, quantity)
+            if full:
+                with self.ledger.connect() as db:
+                    db.execute(f"UPDATE zoho_items SET active=0 WHERE item_id NOT IN ({','.join('?' * len(ids))})", ids)
+            self.status.update(catalog=now(), catalog_error=None)
+        except ZohoError as error:
+            self.status["catalog_error"] = str(error)
+        finally:
+            self.status["refreshing"] = False
+
+    def save_item(self, item, quantity):
+        price = paise(item.get("rate"))
+        if not self.config["prices_include_gst"]:
+            price = round(price * (1 + float(item.get("tax_percentage") or 0) / 100))
+        barcode = str(item.get("ean") or item.get("upc") or item.get("isbn") or "").strip()
+        with self.ledger.connect() as db:
+            db.execute("""
+                INSERT INTO zoho_items VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(item_id) DO UPDATE SET name=excluded.name, sku=excluded.sku, price=excluded.price,
+                    stock=excluded.stock, barcode=excluded.barcode, checked=excluded.checked, active=excluded.active
+            """, (str(item["item_id"]), item["name"][:120], item["sku"][:80], price, quantity, barcode, now(), int(quantity > 0)))
+
+    def catalog(self):
+        """Stall items with stock = Zoho stock minus stall sales Zoho had not counted when it was read."""
+        with self.ledger.connect() as db:
+            items = db.execute("""
+                SELECT z.item_id, z.name, z.sku, z.price, z.stock, COALESCE(NULLIF(b.barcode, ''), z.barcode), z.checked
+                FROM zoho_items z LEFT JOIN barcodes b ON b.item_id = z.item_id WHERE z.active=1 ORDER BY z.name
+            """).fetchall()
+            uncounted = {}
+            since, = db.execute("SELECT value FROM meta WHERE key='zoho_since'").fetchone()
+            for payload, posted in db.execute("""
+                SELECT s.payload, z.posted FROM sales s LEFT JOIN zoho_sales z ON z.sale_id = s.id
+                WHERE COALESCE(z.state, 'pending') != 'skipped'
+            """):
+                sale = json.loads(payload)
+                if sale["time"] < since:
+                    continue
+                for line in sale["items"]:
+                    uncounted.setdefault(line.get("zoho") or line["sku"], []).append((posted, line["quantity"]))
+        products = []
+        for item_id, name, sku, price, stock, barcode, checked in items:
+            pending = uncounted.get(item_id, []) + uncounted.get(sku, [])
+            sold = sum(quantity for posted, quantity in pending if posted is None or posted > checked)
+            products.append({"sku": sku, "name": name, "price": price, "zoho": item_id,
+                             "barcode": barcode, "stock": max(stock - sold, 0)})
+        return products
+
+    def set_barcode(self, item_id, barcode):
+        with self.ledger.connect() as db:
+            if not db.execute("SELECT 1 FROM zoho_items WHERE item_id=?", (item_id,)).fetchone():
+                raise ZohoError("That item is not in the stall catalog.", retry=False)
+            if barcode:
+                db.execute("INSERT OR REPLACE INTO barcodes VALUES (?, ?)", (item_id, barcode))
+            else:
+                db.execute("DELETE FROM barcodes WHERE item_id=?", (item_id,))
+
+    # ---- sales -----------------------------------------------------------------------------
+
+    def queue(self):
+        """Sales to post: new ones since Zoho was connected, plus any due for a retry."""
+        with self.ledger.connect() as db:
+            since, = db.execute("SELECT value FROM meta WHERE key='zoho_since'").fetchone()
+            rows = db.execute("""
+                SELECT s.payload FROM sales s LEFT JOIN zoho_sales z ON z.sale_id = s.id
+                WHERE z.state IS NULL OR (z.state NOT IN ('paid', 'skipped', 'review') AND z.next_try <= ?)
+            """, (time.time(),)).fetchall()
+        sales = [json.loads(row[0]) for row in rows]
+        return [sale for sale in sales if sale["time"] >= since]
+
+    def record(self, sale_id, **fields):
+        with self.ledger.connect() as db:
+            db.execute("INSERT OR IGNORE INTO zoho_sales (sale_id, state) VALUES (?, 'pending')", (sale_id,))
+            if fields:
+                db.execute(f"UPDATE zoho_sales SET {', '.join(k + '=?' for k in fields)} WHERE sale_id=?", (*fields.values(), sale_id))
+            return dict(zip(
+                ("state", "invoice_id", "invoice_number", "invoice_total", "payment_id", "attempts"),
+                db.execute("SELECT state, invoice_id, invoice_number, invoice_total, payment_id, attempts FROM zoho_sales WHERE sale_id=?", (sale_id,)).fetchone(),
+            ))
+
+    def item_ids(self):
+        with self.ledger.connect() as db:
+            return {sku.lower(): item_id for item_id, sku in db.execute("SELECT item_id, sku FROM zoho_items")}
+
+    def post_sale(self, sale):
+        """Create, send and pay the invoice. Each step checks Zoho first, so a retry never duplicates."""
+        state = self.record(sale["id"])
+        reference = "TSLC-" + sale["id"].upper()
+        day = datetime.fromisoformat(sale["time"]).astimezone(INDIA).date().isoformat()
+        if not state["invoice_id"]:
+            found = self.client.call("GET", "/invoices", {"reference_number": reference}).get("invoices", [])
+            if found:
+                invoice = found[0]
+            else:
+                known = self.item_ids()
+                lines = []
+                for line in sale["items"]:
+                    item_id = line.get("zoho") or known.get(line["sku"].lower())
+                    if not item_id:
+                        raise ZohoError(f"SKU {line['sku']} is not in Zoho. Refresh the stall stock, then retry.", retry=False)
+                    gross = line["price"] * line["quantity"]
+                    entry = {"item_id": item_id, "quantity": line["quantity"], "rate": rupees(line["price"]),
+                             "location_id": self.config["location_id"]}
+                    if gross != line["net"]:
+                        entry["discount"] = str(rupees(gross - line["net"]))
+                    lines.append(entry)
+                cashier = sale.get("cashier", {}).get("name", "Unassigned")
+                body = {
+                    "customer_id": self.config["customer_id"], "date": day, "reference_number": reference,
+                    "is_inclusive_tax": True, "discount_type": "item_level", "line_items": lines,
+                    "notes": f"Stall sale. Paid by {sale['payment']}. Cashier: {cashier}.",
+                }
+                for key in ("place_of_supply", "template_id"):
+                    if self.config.get(key):
+                        body[key] = self.config[key]
+                invoice = self.client.call("POST", "/invoices", body=body)["invoice"]
+            state = self.record(sale["id"], state="invoiced", invoice_id=str(invoice["invoice_id"]),
+                                invoice_number=invoice.get("invoice_number"), invoice_total=paise(invoice.get("total")),
+                                posted=now())
+        invoice = self.client.call("GET", f"/invoices/{state['invoice_id']}")["invoice"]
+        if invoice.get("status") == "draft":
+            self.client.call("POST", f"/invoices/{state['invoice_id']}/status/sent")
+        balance = paise(invoice.get("balance"))
+        total = paise(invoice.get("total"))
+        if balance > 0 and not state["payment_id"]:
+            amount = min(balance, sale["total"])
+            body = {
+                "customer_id": self.config["customer_id"], "payment_mode": self.config["payment_modes"].get(sale["payment"], sale["payment"]),
+                "amount": rupees(amount), "date": day, "reference_number": reference,
+                "invoices": [{"invoice_id": state["invoice_id"], "amount_applied": rupees(amount)}],
+            }
+            account = self.config["payment_accounts"].get(sale["payment"])
+            if account:
+                body["account_id"] = account
+            payment = self.client.call("POST", "/customerpayments", body=body)["payment"]
+            self.record(sale["id"], payment_id=str(payment["payment_id"]))
+        if total != sale["total"]:
+            # Usually GST rounding or an item price set without GST in Zoho. Someone should look.
+            self.record(sale["id"], state="review", invoice_total=total, message=(
+                f"Zoho invoice total ₹{total / 100:.2f} differs from the ₹{sale['total'] / 100:.2f} collected. "
+                "Check the invoice in Zoho, then mark it as checked."))
+        else:
+            self.record(sale["id"], state="paid", invoice_total=total, message=None)
+
+    def post_pending(self):
+        for sale in self.queue():
+            if self.stop.is_set():
+                return
+            try:
+                self.post_sale(sale)
+            except ZohoError as error:
+                attempts = self.record(sale["id"])["attempts"] + 1
+                give_up = not error.retry or attempts >= MAX_ATTEMPTS
+                self.record(sale["id"], state="error" if give_up else "retrying", message=str(error), attempts=attempts,
+                            next_try=float("inf") if give_up else time.time() + min(60 * 2 ** attempts, 3600))
+            except (KeyError, ValueError, TypeError) as error:
+                self.record(sale["id"], state="error", message=f"Unexpected Zoho reply ({error}).", next_try=float("inf"))
+
+    def retry(self, sale_id):
+        self.record(sale_id, state="pending", attempts=0, next_try=0, message=None)
+        self.wake.set()
+
+    def mark_checked(self, sale_id):
+        self.record(sale_id, state="paid", message="Total difference checked by admin.")
+
+    def statuses(self, sale_ids):
+        if not sale_ids:
+            return {}
+        with self.ledger.connect() as db:
+            rows = db.execute(f"""
+                SELECT sale_id, state, invoice_number, message FROM zoho_sales WHERE sale_id IN ({','.join('?' * len(sale_ids))})
+            """, list(sale_ids)).fetchall()
+        return {sale_id: {"state": state, "invoice": number, "message": message} for sale_id, state, number, message in rows}
+
+    def summary(self):
+        with self.ledger.connect() as db:
+            counts = dict(db.execute("SELECT state, COUNT(*) FROM zoho_sales GROUP BY state").fetchall())
+            later = db.execute("SELECT COUNT(*) FROM zoho_sales WHERE state='retrying' AND next_try > ?", (time.time(),)).fetchone()[0]
+        waiting = len(self.queue()) + later
+        return {
+            "connected": True, "catalog": self.status["catalog"], "catalogError": self.status["catalog_error"],
+            "refreshing": self.status["refreshing"], "waiting": waiting,
+            "attention": counts.get("error", 0) + counts.get("review", 0), "posted": counts.get("paid", 0),
+        }
+
+    # ---- background worker ---------------------------------------------------------------
+
+    def run(self):
+        next_stock = 0
+        first = True
+        while not self.stop.is_set():
+            self.post_pending()
+            if self.full_refresh.is_set() or first or time.monotonic() >= next_stock:
+                full = first and not self.has_catalog() or self.full_refresh.is_set()
+                self.full_refresh.clear()
+                self.refresh_catalog(full)
+                first = False
+                next_stock = time.monotonic() + self.config["stock_refresh_minutes"] * 60
+            self.wake.wait(20)
+            self.wake.clear()
+
+    def has_catalog(self):
+        with self.ledger.connect() as db:
+            return db.execute("SELECT 1 FROM zoho_items LIMIT 1").fetchone() is not None
+
+    def start(self):
+        threading.Thread(target=self.run, daemon=True, name="zoho-sync").start()
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+
+
+def setup(config_path):
+    """Interactive one-time setup: turn a Self Client code into saved settings."""
+    print("Zoho Inventory setup for the stall POS\n")
+    print("1. Open https://api-console.zoho.in, choose Add Client -> Self Client -> Create.")
+    print("2. Copy the Client ID and Client Secret into the prompts below.")
+    print("3. On the Generate Code tab enter the scope  ZohoInventory.FullAccess.all")
+    print("   choose 10 minutes, add a description, click Create and copy the code.\n")
+    client_id = input("Client ID: ").strip()
+    client_secret = input("Client Secret: ").strip()
+    code = input("Generated code: ").strip()
+    accounts = INDIA_ACCOUNTS
+    query = urllib.parse.urlencode({"grant_type": "authorization_code", "client_id": client_id,
+                                    "client_secret": client_secret, "code": code})
+    client = ZohoClient({}, min_interval=0)
+    tokens = client.send(urllib.request.Request(accounts + "/oauth/v2/token?" + query, method="POST"))
+    if "refresh_token" not in tokens:
+        raise SystemExit("Zoho did not accept the code: " + str(tokens.get("error", tokens)) +
+                         "\nCodes expire after the time you chose. Generate a new one and run setup again.")
+    config = {"client_id": client_id, "client_secret": client_secret, "refresh_token": tokens["refresh_token"],
+              "accounts_url": accounts, "api_url": tokens.get("api_domain", INDIA_API), "organization_id": "x"}
+    client = ZohoClient(config, min_interval=0)
+
+    def choose(label, options):
+        for number, (_, name) in enumerate(options, 1):
+            print(f"  {number}. {name}")
+        while True:
+            answer = input(f"Choose the {label} (number): ").strip()
+            if answer.isdigit() and 1 <= int(answer) <= len(options):
+                return options[int(answer) - 1][0]
+
+    organizations = client.send(urllib.request.Request(
+        config["api_url"] + "/inventory/v1/organizations",
+        headers={"Authorization": "Zoho-oauthtoken " + client.access_token()})).get("organizations", [])
+    if not organizations:
+        raise SystemExit("No Zoho Inventory organisation is available to this user.")
+    print("\nOrganisations:")
+    config["organization_id"] = str(choose("organisation", [(o["organization_id"], o["name"]) for o in organizations]))
+    locations = client.call("GET", "/locations").get("locations", [])
+    print("\nLocations (choose the stall location):")
+    config["location_id"] = str(choose("stall location", [(l["location_id"], l["location_name"]) for l in locations]))
+    name = input("\nName of the Zoho customer used for stall sales (for example Stall walk-in customer): ").strip()
+    contacts = client.call("GET", "/contacts", {"contact_name_contains": name, "contact_type": "customer"}).get("contacts", [])
+    if not contacts:
+        raise SystemExit(f"No customer named like '{name}' was found. Create it in Zoho, then run setup again.")
+    config["customer_id"] = str(choose("customer", [(c["contact_id"], c["contact_name"]) for c in contacts]))
+    answer = input("\nDo your Zoho item selling prices already include GST? (y/n): ").strip().lower()
+    config["prices_include_gst"] = answer != "n"
+    config["payment_modes"] = DEFAULT_PAYMENT_MODES
+    config["payment_accounts"] = {}
+    config["stock_refresh_minutes"] = 30
+    path = Path(config_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config, indent=2))
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+    print(f"\nSaved to {path}. Keep this file private. Start the POS with: py server.py")

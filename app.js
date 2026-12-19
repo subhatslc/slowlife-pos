@@ -25,6 +25,7 @@ let cashierList = [];
 let dashboardSales = [];
 let reportRequest = 0;
 let syncing = false;
+let zohoMode = false;
 
 async function api(path, body) {
   const options = body === undefined ? {} : {
@@ -71,7 +72,7 @@ function setRole(next) {
   byId('register').hidden = !role;
   byId('sign-out').hidden = !role;
   byId('session-label').textContent = role === 'admin' ? 'Signed in as Admin' : role === 'cashier' ? 'Cashier: ' + user.name : '';
-  for (const tab of document.querySelectorAll('[data-admin]')) tab.hidden = role !== 'admin';
+  updateTabs();
   cart.clear();
   bill.reset();
   byId('confirm-payment').hidden = true;
@@ -108,7 +109,19 @@ async function syncRegister() {
       await api('sales', { ...sale, device: device.device });
       await transaction(data => { data.pending = data.pending.filter(item => item.id !== sale.id); });
     }
-    const restocks = await api('restocks?' + new URLSearchParams({ device: device.device }));
+    const catalog = await api('catalog');
+    if (catalog.source === 'zoho') {
+      // Zoho mode: every device shows the shared stall stock, less this device's sales not yet uploaded.
+      await transaction(data => {
+        const unsent = new Map();
+        for (const sale of data.pending ?? []) for (const line of sale.items) unsent.set(line.sku, (unsent.get(line.sku) ?? 0) + line.quantity);
+        data.products = catalog.products.map(item => ({ ...item, stock: Math.max(item.stock - (unsent.get(item.sku) ?? 0), 0) }));
+        data.zoho = true;
+      });
+    } else if (device.zoho) {
+      await transaction(data => { data.zoho = false; });
+    }
+    const restocks = catalog.source === 'zoho' ? [] : await api('restocks?' + new URLSearchParams({ device: device.device }));
     if (restocks.length) {
       await transaction(data => {
         data.appliedRestocks ??= [];
@@ -206,7 +219,100 @@ function renderCheckout() {
   bill.querySelector('[type=submit]').disabled = !cart.size || discount > subtotal;
 }
 
+function updateTabs() {
+  for (const tab of document.querySelectorAll('[data-admin]')) tab.hidden = role !== 'admin' || (tab.hasAttribute('data-zoho') && !zohoMode);
+  for (const node of document.querySelectorAll('[data-admin-only]')) node.hidden = role !== 'admin';
+  const current = document.querySelector('nav button[aria-pressed=true]');
+  if (current?.hidden) selectView('checkout');
+}
+
+function renderZohoStock() {
+  byId('catalog-status').textContent = state.products.length + ' products at the stall location';
+  byId('zoho-list').replaceChildren(...state.products.map(item => {
+    const row = element('article', undefined, 'row');
+    const label = element('div');
+    label.append(element('strong', item.name), element('small', ' ' + item.sku + ' · ' + item.stock + ' in stock · ' + money(item.price)));
+    row.append(label);
+    if (role === 'admin') {
+      const form = element('form', undefined, 'controls');
+      const input = element('input');
+      input.value = item.barcode ?? '';
+      input.maxLength = 80;
+      input.placeholder = 'Barcode';
+      input.setAttribute('aria-label', 'Barcode for ' + item.name);
+      form.append(input, element('button', 'Save barcode'));
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        run(async () => {
+          await api('zoho', { action: 'barcode', itemId: item.zoho, barcode: input.value });
+          byId('notice').textContent = 'Barcode saved for ' + item.name + '. It applies on every device.';
+          await syncRegister();
+        });
+      });
+      row.append(form);
+    } else {
+      row.append(element('small', item.barcode ? 'Barcode ' + item.barcode : 'No barcode'));
+    }
+    return row;
+  }));
+  if (!state.products.length) byId('zoho-list').append(element('p', 'No stock at the stall location yet. Move stock to it in Zoho with a transfer order, then ask the admin to refresh.'));
+}
+
+const zohoStates = {
+  pending: 'Waiting to send to Zoho', retrying: 'Waiting to send to Zoho (retrying)', invoiced: 'Sending to Zoho',
+  paid: 'In Zoho', review: 'Zoho: check total', error: 'Zoho: needs attention',
+};
+function zohoLabel(sale) {
+  if (!sale.zoho) return zohoMode ? 'Waiting to send to Zoho' : '';
+  return sale.zoho.state === 'paid' ? 'Zoho ' + sale.zoho.invoice : zohoStates[sale.zoho.state] ?? sale.zoho.state;
+}
+
+async function loadZoho() {
+  if (role !== 'admin') return;
+  let report;
+  try {
+    report = await api('zoho');
+  } catch (error) {
+    if (error.status === 401 || error.status === 403) setRole(null);
+    throw error;
+  }
+  if (!report.connected) return;
+  const cards = [['Sent to Zoho', report.posted], ['Waiting to send', report.waiting], ['Needs attention', report.attention]];
+  byId('zoho-summary').replaceChildren(...cards.map(([label, value]) => {
+    const card = element('div');
+    card.append(element('small', label), element('h3', String(value)));
+    return card;
+  }));
+  byId('zoho-catalog').textContent = report.catalogError ? 'Could not read Zoho stock: ' + report.catalogError
+    : report.refreshing ? 'Reading stock from Zoho…'
+    : report.catalog ? 'Stall stock last read from Zoho ' + new Date(report.catalog).toLocaleString('en-IN') : 'Stall stock not read yet.';
+  byId('zoho-problems').replaceChildren(...report.problems.map(problem => {
+    const row = element('article', undefined, 'row');
+    const label = element('div');
+    label.append(element('strong', money(problem.total) + ' · ' + problem.cashier + ' · ' + new Date(problem.time).toLocaleString('en-IN')),
+      element('p', problem.message ?? 'Unknown problem.'), element('small', 'Receipt ' + receiptNumber({ id: problem.saleId }) + (problem.invoice ? ' · Zoho ' + problem.invoice : '')));
+    const controls = element('div', undefined, 'controls');
+    if (problem.state === 'review') controls.append(button('Mark as checked', async () => { await api('zoho', { action: 'checked', saleId: problem.saleId }); await loadZoho(); }));
+    else controls.append(button('Try again', async () => { await api('zoho', { action: 'retry', saleId: problem.saleId }); byId('notice').textContent = 'Sending again to Zoho.'; await loadZoho(); }));
+    row.append(label, controls);
+    return row;
+  }));
+  if (!report.problems.length) byId('zoho-problems').append(element('p', 'Nothing needs attention.'));
+  byId('zoho-refunds').replaceChildren(...report.refunds.map(refund => {
+    const row = element('article', undefined, 'row');
+    const label = element('div');
+    label.append(element('strong', 'Refund ' + money(refund.total) + (refund.invoice ? ' · invoice ' + refund.invoice : '')),
+      element('small', ' ' + refund.items.map(line => line.quantity + ' × ' + line.name).join(', ') + (refund.restock ? ' · return to stall stock' : ' · not restocked')));
+    row.append(label, button('Entered in Zoho', async () => { await api('zoho', { action: 'refund-entered', refundId: refund.id }); await loadZoho(); }));
+    return row;
+  }));
+  if (!report.refunds.length) byId('zoho-refunds').append(element('p', 'No refunds to enter.'));
+}
+
 function renderStock() {
+  byId('zoho-stock').hidden = !zohoMode;
+  byId('manual-stock').hidden = zohoMode;
+  if (zohoMode) return renderZohoStock();
   byId('stock-list').replaceChildren(...state.products.map(item => {
     const row = element('article', undefined, 'row');
     const form = element('form', undefined, 'controls');
@@ -298,7 +404,8 @@ function renderSales() {
   }));
   byId('history').replaceChildren(...daily.map(entry => {
     const row = element('article', undefined, 'row');
-    row.append(element('strong', entry.type + ' · ' + money(entry.total)), element('small', entry.reference + ' · ' + entry.payment + ' · ' + entry.cashier.name));
+    const zohoText = entry.type === 'Sale' ? zohoLabel(entry) : '';
+    row.append(element('strong', entry.type + ' · ' + money(entry.total)), element('small', entry.reference + ' · ' + entry.payment + ' · ' + entry.cashier.name + (zohoText ? ' · ' + zohoText : '')));
     if (entry.type === 'Sale') row.append(button('Receipt', () => receipt(entry, true)));
     return row;
   }));
@@ -347,6 +454,10 @@ function startReturn(sale) {
 const updates = new BroadcastChannel('slowlife-stall-pos');
 async function refresh() {
   state = await transaction();
+  if (zohoMode !== !!state.zoho) {
+    zohoMode = !!state.zoho;
+    updateTabs();
+  }
   renderCheckout();
   renderStock();
   const pending = state.pending?.length ?? 0;
@@ -367,6 +478,7 @@ for (const tab of document.querySelectorAll('nav button')) {
     if (view === 'sales') await loadDashboard();
     else clearDashboard();
     if (view === 'cashiers') await loadCashiers();
+    if (view === 'zoho-sync') await loadZoho();
   }));
 }
 
@@ -508,6 +620,12 @@ byId('return-dialog').addEventListener('close', () => byId('return-error')?.remo
 byId('print').addEventListener('click', () => window.print());
 byId('report-date').value = date(Date.now());
 byId('report-date').addEventListener('change', () => run(loadDashboard));
+byId('refresh-zoho-sync').addEventListener('click', () => run(loadZoho));
+byId('refresh-zoho').addEventListener('click', () => run(async () => {
+  await api('zoho', { action: 'refresh' });
+  byId('notice').textContent = 'Reading every item from Zoho. This can take a few minutes for a large catalogue; stock updates here as it finishes.';
+}));
+setInterval(() => { if (!byId('zoho-sync').hidden && navigator.onLine) void run(loadZoho); }, 15000);
 byId('report-cashier').addEventListener('change', () => run(async () => renderSales()));
 byId('refresh-sales').addEventListener('click', () => run(loadDashboard));
 byId('export').addEventListener('click', () => run(() => {

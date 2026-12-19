@@ -60,3 +60,7 @@ dialog form[method=dialog]{display:flex;justify-content:end;gap:.5rem;margin-top
 #add-cashier{grid-template-columns:repeat(auto-fit,minmax(180px,1fr));align-items:end;margin-bottom:.6rem}
 #cashier-list .inactive strong{opacity:.6}
 #cashiers h2+p{margin-top:0}
+
+#zoho-list .controls input{width:11rem}
+#zoho-problems p{margin:.25rem 0}
+#zoho-sync h3{margin-top:1.25rem}

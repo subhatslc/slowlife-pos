@@ -63,8 +63,67 @@ The local server binds to 127.0.0.1 for testing behind the protected tunnel.
 Deployment on Hostinger and live Zoho syncing require additional setup. Use
 sample data and keep the ledger file and passwords private.
 
-Run the billing and scanner checks with `npm test` and the shared-ledger
-permissions test with `py -m unittest test_server` on Windows.
+Run the billing and scanner checks with `npm test`, and the server and Zoho
+checks with `py -m unittest test_server test_zoho` on Windows.
+
+## Connect Zoho Inventory (optional)
+
+Without Zoho, the POS works as before: stock is typed in under **Stall stock**
+on each device. When Zoho is connected:
+
+- Products, prices and stock come from one **stall location** in Zoho Inventory
+  and are shared by every device. Sales lower stock in the POS straight away,
+  and the POS re-reads Zoho every 30 minutes.
+- Each stall sale becomes a **paid Zoho invoice** for the stall location, under
+  one walk-in customer. The invoice reference is the POS receipt number
+  (`TSLC-…`), the note names the cashier, and the payment uses the sale's
+  payment method. A sale is never invoiced twice, even if the connection drops.
+- Sales made offline are sent when the POS is back online.
+- The admin's **Zoho sync** tab shows what was sent, what is waiting, and
+  anything that needs attention (for example a Zoho total that differs from
+  what was collected, or a product missing from Zoho), with **Try again**.
+- Refunds are **not** sent to Zoho automatically. They are listed under
+  **Zoho sync → Refunds to enter in Zoho**: create the sales return and credit
+  note in Zoho, then click **Entered in Zoho**.
+- Barcodes are read from the Zoho item's EAN/UPC/ISBN field. The admin can also
+  set a barcode under **Stall stock**; it applies on every device.
+
+### Before connecting (needs a Zoho admin)
+
+1. Check GST: gear icon → Taxes → GST Settings (GSTIN and state), and that each
+   stall product has its HSN code and GST rate.
+2. Create a location for the stall: gear icon → Locations → New, for example
+   **Stall**. Before each event, move stock to it with a **transfer order**.
+3. Create a customer for stall sales, for example **Stall walk-in customer**,
+   with GST treatment **Consumer** and place of supply = the stall's state.
+4. Check whether your item selling prices include GST. Setup asks this.
+
+### Connect
+
+1. Stop the POS server (Ctrl+C), then run `py server.py --zoho-setup`.
+2. Follow the prompts. In short: open https://api-console.zoho.in, choose
+   **Add Client → Self Client → Create**, copy the Client ID and Client Secret,
+   then on **Generate Code** enter the scope `ZohoInventory.FullAccess.all`,
+   choose 10 minutes, and paste the code into the prompt. Choose your
+   organisation, the stall location and the walk-in customer.
+3. Start the POS again with `py server.py`. It prints
+   "Zoho Inventory connected". The first stock read checks every item, which can
+   take a few minutes for a large catalogue (Zoho allows about 100 requests a
+   minute).
+4. Sign in as admin and open **Zoho sync** and **Stall stock** to check.
+
+The settings, including the Zoho key, are saved in
+`~/.slowlife-pos/zoho.json` on the server computer only. Keep it private; it is
+never sent to phones. Only sales made after connecting are sent to Zoho. After
+moving stock in Zoho, click **Stall stock → Refresh all from Zoho** to see it
+before the next 30-minute check. To change how payment methods appear in Zoho
+(default Cash → Cash, UPI → Bank Transfer, Card → Credit Card) or which account
+they are deposited to, edit `payment_modes` and `payment_accounts`
+(Zoho account IDs) in `zoho.json`. To disconnect, rename `zoho.json` and restart.
+
+Test the connection with a few sales in a Zoho test organisation or with
+low-value items, and compare the invoices with the receipts, before using it at
+a real event.
 
 ## Scan a barcode at checkout
 
