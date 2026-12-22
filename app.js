@@ -75,6 +75,8 @@ function setRole(next) {
   byId('return-lines').replaceChildren();
   byId('login').hidden = !!role;
   byId('register').hidden = !role;
+  byId('sidebar').hidden = byId('menu').hidden = !role;
+  if (byId('register').hidden) setMenu(false);
   byId('sign-out').hidden = !role;
   byId('session-label').textContent = role === 'admin' ? 'Signed in as Admin' : role === 'cashier' ? 'Cashier: ' + user.name : '';
   updateTabs();
@@ -566,8 +568,26 @@ async function update(change) {
 }
 updates.onmessage = () => run(refresh);
 
+// On phones the sidebar slides in from the Menu button; on wider screens it is always shown.
+function setMenu(open) {
+  byId('sidebar').classList.toggle('open', open);
+  byId('menu-backdrop').hidden = !open;
+  byId('menu').setAttribute('aria-expanded', String(open));
+}
+byId('menu').addEventListener('click', () => {
+  setMenu(true);
+  document.querySelector('nav button[aria-pressed=true]')?.focus();
+});
+byId('menu-backdrop').addEventListener('click', () => setMenu(false));
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || !byId('sidebar').classList.contains('open')) return;
+  setMenu(false);
+  byId('menu').focus();
+});
+
 for (const tab of document.querySelectorAll('nav button')) {
   tab.addEventListener('click', () => run(async () => {
+    setMenu(false);
     const view = tab.dataset.view;
     if (tab.hasAttribute('data-admin') && role !== 'admin') return;
     selectView(view);

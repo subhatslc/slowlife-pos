@@ -10,9 +10,21 @@
 </head>
 <body>
 <header>
-  <div><p class="brand">The Slow Life Co.</p><h1>Stall POS</h1></div>
+  <button id="menu" type="button" aria-controls="sidebar" aria-expanded="false" hidden>☰ Menu</button>
+  <div class="title"><p class="brand">The Slow Life Co.</p><h1>Stall POS</h1></div>
   <div class="status"><span id="network"></span><span id="session-label"></span><span id="sync-status" aria-live="polite"></span><button id="sign-out" type="button" hidden>Sign out</button></div>
 </header>
+<div class="layout">
+  <nav id="sidebar" aria-label="POS sections" hidden>
+    <button data-view="checkout" aria-pressed="true">Checkout</button>
+    <button data-view="inventory" aria-pressed="false">Stall stock</button>
+    <button data-view="sales" aria-pressed="false" data-admin hidden>Admin dashboard</button>
+    <button data-view="move-stock" aria-pressed="false" data-admin data-zoho hidden>Move stock</button>
+    <button data-view="zoho-sync" aria-pressed="false" data-admin data-zoho hidden>Zoho sync</button>
+    <button data-view="cashiers" aria-pressed="false" data-admin hidden>Cashiers</button>
+    <button data-view="password-settings" aria-pressed="false" data-admin hidden>Admin password</button>
+  </nav>
+  <div id="menu-backdrop" hidden></div>
 <main>
   <section id="login" class="panel login">
     <h2>Sign in to the POS</h2>
@@ -25,15 +37,6 @@
   </section>
   <p id="notice" role="status"></p>
   <div id="register" hidden>
-  <nav aria-label="POS sections">
-    <button data-view="checkout" aria-pressed="true">Checkout</button>
-    <button data-view="inventory" aria-pressed="false">Stall stock</button>
-    <button data-view="sales" aria-pressed="false" data-admin hidden>Admin dashboard</button>
-    <button data-view="move-stock" aria-pressed="false" data-admin data-zoho hidden>Move stock</button>
-    <button data-view="zoho-sync" aria-pressed="false" data-admin data-zoho hidden>Zoho sync</button>
-    <button data-view="cashiers" aria-pressed="false" data-admin hidden>Cashiers</button>
-    <button data-view="password-settings" aria-pressed="false" data-admin hidden>Admin password</button>
-  </nav>
   <section id="checkout" class="checkout">
     <div class="catalog">
       <h2>Products</h2>
@@ -138,6 +141,7 @@
   </section>
   </div>
 </main>
+</div>
 <dialog id="scanner-dialog" aria-labelledby="scanner-title"><h2 id="scanner-title">Scan a barcode</h2><video playsinline muted hidden></video><p role="status"></p><button type="button">Close scanner</button></dialog>
 <dialog id="receipt-dialog"><div id="receipt"></div><form method="dialog"><button>Close</button><button type="button" id="print" class="primary">Print receipt</button></form></dialog>
 <dialog id="cashier-password-dialog"><form id="cashier-password-form" class="fields"><h2>Reset password</h2><p id="cashier-password-for"></p><label>New password<input name="password" type="password" autocomplete="new-password" required></label><label>Confirm new password<input name="confirm" type="password" autocomplete="new-password" required></label><p id="cashier-password-error" role="alert"></p><button type="submit" class="primary">Save password</button><button type="button" id="cancel-cashier-password">Cancel</button></form></dialog>
