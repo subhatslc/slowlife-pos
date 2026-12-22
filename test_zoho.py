@@ -1,4 +1,6 @@
 """Tests the Zoho connection against a small fake Zoho Inventory server."""
+import contextlib
+import io
 import json
 import tempfile
 import threading
@@ -38,6 +40,12 @@ class FakeZoho(ThreadingHTTPServer):
         self.lose_create_reply = False  # transfer order is created, but the reply is lost
         self.fail_mark = False          # mark-as-received fails once
         self.lock = threading.Lock()
+        self.contacts = [
+            {"contact_id": "77", "contact_name": "Stall Walk-in Customer", "contact_type": "customer", "notes": ""},
+            {"contact_id": "78", "contact_name": "Walker Oils Pvt Ltd", "contact_type": "vendor", "notes": ""},
+            {"contact_id": "79", "contact_name": "Asha Retail", "contact_type": "customer", "notes": "walk-in buyer"},
+        ]
+        self.codes = {"good-code"}
 
 
 class FakeHandler(BaseHTTPRequestHandler):
@@ -58,6 +66,13 @@ class FakeHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         server.calls.append(("POST", url.path, body))
         if url.path == "/oauth/v2/token":
+            query = {key: values[0] for key, values in parse_qs(url.query).items()}
+            if query.get("grant_type") == "authorization_code":
+                if query.get("code") not in server.codes:
+                    return self.reply({"error": "invalid_code"})
+                server.codes.discard(query["code"])  # codes work once
+                return self.reply({"access_token": "token", "refresh_token": "saved-refresh", "expires_in": 3600,
+                                   "api_domain": f"http://127.0.0.1:{server.server_port}"})
             return self.reply({"access_token": "token", "expires_in": 3600})
         assert self.headers["Authorization"] == "Zoho-oauthtoken token"
         if server.down:
@@ -129,6 +144,17 @@ class FakeHandler(BaseHTTPRequestHandler):
         parts = url.path.split("/")
         if server.down and url.path != "/oauth/v2/token":
             return self.reply({"code": 1, "message": "Service unavailable"}, 503)
+        if url.path == "/inventory/v1/organizations":
+            return self.reply({"code": 0, "organizations": [{"organization_id": "1", "name": "Maduras Herbals"}]})
+        if url.path == "/inventory/v1/contacts":
+            assert "contact_type" not in query  # not a Zoho filter
+            if "search_text" in query:
+                text = query["search_text"].lower()
+                found = [c for c in server.contacts if text in c["contact_name"].lower() or text in c["notes"].lower()]
+            else:
+                text = query.get("contact_name_contains", "").lower()
+                found = [c for c in server.contacts if text in c["contact_name"].lower()]
+            return self.reply({"code": 0, "contacts": found})
         if url.path == "/inventory/v1/locations":
             return self.reply({"code": 0, "locations": server.locations})
         if url.path == "/inventory/v1/transferorders":
@@ -250,6 +276,69 @@ class ZohoSyncTest(unittest.TestCase):
         self.sync.refresh_catalog(full=True)
         self.sync.post_pending()
         self.assertEqual(self.fake.invoices, {})
+
+
+class SetupTest(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeZoho()
+        threading.Thread(target=self.fake.serve_forever, daemon=True).start()
+        self.addCleanup(self.fake.server_close)
+        self.addCleanup(self.fake.shutdown)
+        self.original = zoho.INDIA_ACCOUNTS
+        zoho.INDIA_ACCOUNTS = f"http://127.0.0.1:{self.fake.server_port}"
+        self.addCleanup(setattr, zoho, "INDIA_ACCOUNTS", self.original)
+        files = tempfile.TemporaryDirectory()
+        self.addCleanup(files.cleanup)
+        self.path = Path(files.name) / "zoho.json"
+
+    def run_setup(self, answers):
+        answers = iter(answers)
+        prompts = []
+        def ask(prompt):
+            prompts.append(prompt)
+            return next(answers)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            try:
+                zoho.setup(self.path, ask)
+            except SystemExit as stop:
+                return prompts, output.getvalue() + str(stop)
+        return prompts, output.getvalue()
+
+    def test_full_setup(self):
+        _, output = self.run_setup(["id", "secret", "good-code", "1", "1", "Stall Walk-in Customer", "1", "y"])
+        config = zoho.load_config(self.path)
+        self.assertEqual((config["organization_id"], config["location_id"], config["customer_id"], config["refresh_token"]),
+                         ("1", STALL, "77", "saved-refresh"))
+        self.assertIn("Customer: Stall Walk-in Customer", output)
+
+    def test_lists_leave_out_suppliers_and_inactive_locations(self):
+        prompts, output = self.run_setup(["id", "secret", "good-code", "1", "2", "walk", "1", "n"])
+        self.assertIn("1. Stall Walk-in Customer", output)
+        self.assertNotIn("Walker Oils", output)   # a supplier, not a customer
+        self.assertNotIn("Asha Retail", output)   # matched only on its notes
+        self.assertNotIn("Old godown", output)    # inactive location
+        config = zoho.load_config(self.path)
+        self.assertEqual((config["location_id"], config["prices_include_gst"]), (MAIN, False))
+
+    def test_customer_not_found_then_found_on_second_try(self):
+        _, output = self.run_setup(["id", "secret", "good-code", "1", "1", "Counter sale", "y", "walk-in", "1", "y"])
+        self.assertIn("No active customer matching 'Counter sale'", output)
+        self.assertEqual(zoho.load_config(self.path)["customer_id"], "77")
+
+    def test_paused_setup_resumes_without_a_new_code(self):
+        _, output = self.run_setup(["id", "secret", "good-code", "1", "1", "Counter sale", "n"])
+        self.assertIn("Setup paused", output)
+        with self.assertRaises(SystemExit):
+            zoho.load_config(self.path)  # not usable until finished, so the POS will not start half-connected
+        # The code was used up, but the saved sign-in is reused.
+        prompts, output = self.run_setup(["y", "1", "1", "walk", "1", "y"])
+        self.assertFalse(any("code" in prompt.lower() for prompt in prompts))
+        self.assertEqual(zoho.load_config(self.path)["customer_id"], "77")
+
+    def test_rejected_code_saves_nothing(self):
+        _, output = self.run_setup(["id", "secret", "old-code"])
+        self.assertIn("did not accept the code", output)
+        self.assertFalse(self.path.exists())
 
 
 if __name__ == "__main__":
