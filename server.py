@@ -472,6 +472,8 @@ class Handler(BaseHTTPRequestHandler):
         sync = self.server.zoho
         if not sync:
             raise ClientError(400, "Zoho is not connected.")
+        if not sync.can_transfer:
+            raise ClientError(400, "Move stock inside Zoho Books, then press Refresh all from Zoho under Stall stock.")
         try:
             locations = sync.locations()
         except zoho.ZohoError as error:
@@ -489,6 +491,8 @@ class Handler(BaseHTTPRequestHandler):
         sync = self.server.zoho
         if not sync:
             raise ClientError(400, "Zoho is not connected.")
+        if not sync.can_transfer:
+            raise ClientError(400, "Move stock inside Zoho Books, then press Refresh all from Zoho under Stall stock.")
         transfer_id = uuid(body.get("id"))
         direction, other, lines = body.get("direction"), body.get("otherLocation"), body.get("lines")
         require(direction in ("to-stall", "from-stall"), "Choose whether stock goes to or from the stall.")
@@ -562,7 +566,7 @@ class Handler(BaseHTTPRequestHandler):
         if action == ("GET", "/api/catalog"):
             if not self.server.zoho:
                 return self.reply({"source": "manual"})
-            return self.reply({"source": "zoho", "products": self.server.zoho.catalog()})
+            return self.reply({"source": "zoho", "transfers": self.server.zoho.can_transfer, "products": self.server.zoho.catalog()})
         if action == ("GET", "/api/zoho/search"):
             if not self.server.zoho:
                 raise ClientError(400, "Zoho is not connected.")
@@ -608,7 +612,7 @@ def main():
     cli.add_argument("--port", type=int, default=8765)
     cli.add_argument("--db", type=Path, default=Path.home() / ".slowlife-pos" / "ledger.sqlite3")
     cli.add_argument("--zoho-config", type=Path, default=Path.home() / ".slowlife-pos" / "zoho.json")
-    cli.add_argument("--zoho-setup", action="store_true", help="connect the POS to Zoho Inventory, then exit")
+    cli.add_argument("--zoho-setup", action="store_true", help="connect the POS to Zoho Books, then exit")
     args = cli.parse_args()
     if args.zoho_setup:
         zoho.setup(args.zoho_config)
@@ -634,9 +638,11 @@ def main():
     with POSServer(args.port, ledger, sync) as server:
         if sync:
             sync.start()
+            if sync.can_transfer:
+                print("This connection still uses Zoho Inventory. To use Zoho Books only, run with --zoho-setup.", flush=True)
             print(f"Connected through {zoho.APPS[config['app']][0]}. Stall stock and invoices sync in the background.", flush=True)
         else:
-            print("Zoho Inventory not connected (stock is managed in the POS). Run with --zoho-setup to connect.", flush=True)
+            print("Zoho not connected (stock is managed in the POS). Run with --zoho-setup to connect.", flush=True)
         print(f"Slow Life Co. POS is running at http://127.0.0.1:{args.port}", flush=True)
         try:
             server.serve_forever()

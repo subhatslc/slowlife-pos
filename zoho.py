@@ -1,4 +1,4 @@
-"""Zoho Inventory connection for the stall POS.
+"""Zoho Books connection for the stall POS.
 
 Zoho owns stock. The POS reads the stall location's stock from Zoho and turns each
 stall sale into a paid Zoho invoice for that location. Every step is safe to repeat:
@@ -24,7 +24,8 @@ MAX_ATTEMPTS = 6
 BULK_SIZE = 50          # items read with one API call
 LIMIT_PAUSE = 30 * 60   # seconds without API calls after Zoho's daily limit is reached
 APPS = {"books": ("Zoho Books", "/books/v3"), "inventory": ("Zoho Inventory", "/inventory/v1")}
-SCOPES = {"books": "ZohoBooks.fullaccess.all,ZohoInventory.FullAccess.all", "inventory": "ZohoInventory.FullAccess.all"}
+BOOKS_SCOPE = "ZohoBooks.fullaccess.all"
+FULL_READ_ITEMS = 1000  # with Zoho Books, every stock check covers all items up to this many
 
 
 class ZohoError(Exception):
@@ -60,7 +61,7 @@ def load_config(path):
         raise SystemExit(f"{path} is missing: {', '.join(missing)}. Run: py server.py --zoho-setup")
     config.setdefault("accounts_url", INDIA_ACCOUNTS)
     config.setdefault("api_url", INDIA_API)
-    config.setdefault("app", "inventory")
+    config.setdefault("app", "inventory")  # connections made before setup used Zoho Books
     if config["app"] not in APPS:
         raise SystemExit(f'{path}: "app" must be "books" or "inventory".')
     config.setdefault("prices_include_gst", True)
@@ -90,7 +91,7 @@ def display_name(name, prefix):
 
 
 class ZohoClient:
-    """Small Zoho Inventory API client: refreshes the access token and spaces out calls."""
+    """Small Zoho API client: refreshes the access token and spaces out calls."""
 
     def __init__(self, config, min_interval=0.7):
         self.config = config
@@ -106,10 +107,6 @@ class ZohoClient:
     def resume(self):
         """Try Zoho again now, even if the daily limit was reached a moment ago."""
         self.paused_until = {}
-
-    def app_for(self, path):
-        # Transfer orders are a Zoho Inventory feature, so moving stock always goes through Zoho Inventory.
-        return "inventory" if path.startswith("/transferorders") else self.config.get("app", "inventory")
 
     def access_token(self):
         if self.token and time.monotonic() < self.token_expires:
@@ -150,7 +147,7 @@ class ZohoClient:
             raise ZohoError(f"Zoho unreachable: {error}") from None
 
     def call(self, method, path, params=None, body=None):
-        app = self.app_for(path)
+        app = self.config.get("app", "inventory")
         with self.lock:
             if self.paused:
                 raise ZohoPausedError()
@@ -195,7 +192,7 @@ class ZohoClient:
             located = located or bool(details)
             if len(found) > 1 and not located:
                 # Never show everything as out of stock, or spend a call per item, because of a Zoho setting.
-                raise ZohoError(f"{APPS[self.app_for('/itemdetails')][0]} did not give stock for each location. "
+                raise ZohoError(f"{APPS[self.config.get('app', 'inventory')][0]} did not give stock for each location. "
                                 "Check that stock tracking and locations are turned on.", retry=False)
             for item_id in batch:
                 yield details.get(item_id) or self.call("GET", f"/items/{item_id}")["item"]
@@ -251,6 +248,11 @@ class ZohoSync:
             db.execute("INSERT OR IGNORE INTO meta VALUES ('zoho_since', ?)", (now(),))
             # A pause lasts until the admin resumes it, even if the POS is restarted.
             self.client.paused = db.execute("SELECT 1 FROM meta WHERE key='zoho_paused'").fetchone() is not None
+
+    @property
+    def can_transfer(self):
+        """Zoho Books has no documented API for transfer orders, so stock is moved inside Zoho Books."""
+        return self.config["app"] == "inventory"
 
     @property
     def paused(self):
@@ -479,6 +481,8 @@ class ZohoSync:
         Safe to repeat with the same id: the transfer order number is derived from the id, and Zoho
         is searched for that number before anything is created.
         """
+        if not self.can_transfer:
+            raise ZohoError("Move stock inside Zoho Books.", retry=False)
         stall = str(self.config["location_id"])
         number = "POS-TO-" + transfer_id.replace("-", "")[:12].upper()
         with self.transfer_lock:
@@ -741,12 +745,18 @@ class ZohoSync:
                     self.forget_full_read()
                     self.full_refresh.clear()
                 # A full read that was cut short is started again, or products would stay missing.
-                full = first and not self.has_catalog() or not self.full_read_done()
+                full = first and not self.has_catalog() or not self.full_read_done() or self.small_books_catalog()
                 self.refresh_catalog(full)
                 first = False
                 next_stock = time.monotonic() + self.config["stock_refresh_minutes"] * 60
             self.wake.wait(20)
             self.wake.clear()
+
+    def small_books_catalog(self):
+        """Stock moved to the stall inside Zoho Books must show up without anyone pressing Refresh all."""
+        with self.ledger.connect() as db:
+            count, = db.execute("SELECT COUNT(*) FROM zoho_items").fetchone()
+        return self.config["app"] == "books" and count <= FULL_READ_ITEMS
 
     def full_read_done(self):
         with self.ledger.connect() as db:
@@ -798,18 +808,16 @@ def setup(config_path, ask=input):
     """
     path = Path(config_path)
     saved = json.loads(path.read_text()) if path.is_file() else {}
-    print("Zoho Inventory setup for the stall POS\n")
+    print("Zoho Books setup for the stall POS\n")
+    if saved.get("refresh_token") and saved.get("app") != "books":
+        print("The saved connection uses Zoho Inventory. Zoho Books needs a new sign-in.\n")
+        saved = {}
     if saved.get("refresh_token") and ask("A Zoho sign-in is already saved. Use it? (y/n): ").strip().lower() != "n":
         config = saved
     else:
-        print("The POS can use the API allowance of Zoho Books or of Zoho Inventory. Books needs both apps in")
-        print("the same organisation; moving stock between locations still goes through Zoho Inventory.")
-        app = ""
-        while app not in APPS:
-            app = ask("Connect through (books/inventory): ").strip().lower()
-        print("\n1. Open https://api-console.zoho.in, choose Add Client -> Self Client -> Create.")
+        print("1. Open https://api-console.zoho.in, choose Add Client -> Self Client -> Create.")
         print("2. Copy the Client ID and Client Secret into the prompts below.")
-        print("3. On the Generate Code tab enter the scope  " + SCOPES[app])
+        print("3. On the Generate Code tab enter the scope  " + BOOKS_SCOPE)
         print("   choose 10 minutes, add a description, click Create and copy the code.\n")
         client_id = ask("Client ID: ").strip()
         client_secret = ask("Client Secret: ").strip()
@@ -820,14 +828,11 @@ def setup(config_path, ask=input):
         if "refresh_token" not in tokens:
             raise SystemExit("Zoho did not accept the code: " + str(tokens.get("error", tokens)) +
                              "\nCodes expire after the time you chose. Generate a new one and run setup again.")
-        config = {"app": app, "client_id": client_id, "client_secret": client_secret, "refresh_token": tokens["refresh_token"],
+        config = {"app": "books", "client_id": client_id, "client_secret": client_secret, "refresh_token": tokens["refresh_token"],
                   "accounts_url": INDIA_ACCOUNTS, "api_url": tokens.get("api_domain", INDIA_API)}
         save_config(path, config)
     config["organization_id"] = config.get("organization_id") or "x"
     client = ZohoClient(config, min_interval=0)
-    app = config.get("app", "inventory")
-    print(f"\nConnecting through {APPS[app][0]}.")
-
     def choose(label, options):
         for number, (_, name) in enumerate(options, 1):
             print(f"  {number}. {name}")
@@ -837,8 +842,8 @@ def setup(config_path, ask=input):
                 return options[int(answer) - 1]
 
     organizations = client.send(urllib.request.Request(
-        config["api_url"] + APPS[app][1] + "/organizations",
-        headers={"Authorization": "Zoho-oauthtoken " + client.access_token()}), app).get("organizations", [])
+        config["api_url"] + APPS["books"][1] + "/organizations",
+        headers={"Authorization": "Zoho-oauthtoken " + client.access_token()}), "books").get("organizations", [])
     if not organizations:
         raise SystemExit("No Zoho organisation is available to this user.")
     print("\nOrganisations:")
@@ -849,16 +854,6 @@ def setup(config_path, ask=input):
     print("\nLocations. Choose where the stall sells from: a separate stall location, or your main location")
     print("if you decided to sell from it directly.")
     location_id, location_name = choose("stall location", locations)
-    if app == "books":
-        # Moving stock uses Zoho Inventory with the same IDs, so both apps must share the organisation.
-        try:
-            shared = ZohoClient({**config, "app": "inventory"}, min_interval=0).call("GET", "/locations").get("locations", [])
-        except ZohoError as error:
-            print(f"\nCould not check Zoho Inventory ({error}). Selling works through Zoho Books; try Move stock later.")
-        else:
-            if location_id not in {str(loc["location_id"]) for loc in shared}:
-                raise SystemExit("This location is in Zoho Books but not in Zoho Inventory, so the two are not linked. "
-                                 "Link them in Zoho, or run setup again and choose inventory.")
     config["location_id"] = location_id
     save_config(path, config)
     while True:

@@ -31,6 +31,7 @@ let reportRequest = 0;
 let syncing = false;
 let zohoMode = false;
 let zohoPaused = false;
+let zohoTransfers = false;
 
 async function api(path, body) {
   const options = body === undefined ? {} : {
@@ -125,6 +126,7 @@ async function syncRegister() {
         for (const sale of data.pending ?? []) for (const line of sale.items) unsent.set(line.sku, (unsent.get(line.sku) ?? 0) + line.quantity);
         data.products = catalog.products.map(item => ({ ...item, stock: Math.max(item.stock - (unsent.get(item.sku) ?? 0), 0) }));
         data.zoho = true;
+        data.transfers = catalog.transfers;
       });
     } else if (device.zoho) {
       await transaction(data => { data.zoho = false; });
@@ -282,7 +284,7 @@ function renderCheckout() {
     tile.append(element('strong', item.name), element('small', item.sku + ' · ' + item.stock + ' in stock'), element('span', money(item.price)));
     return tile;
   }));
-  if (!products.length) byId('products').append(element('p', search ? 'No matching products.' : zohoMode ? 'No stock at the stall yet. The admin can send stock under Move stock.' : 'Add products under Stall stock to start.'));
+  if (!products.length) byId('products').append(element('p', search ? 'No matching products.' : zohoMode ? noStallStock() : 'Add products under Stall stock to start.'));
   if (zohoMode && search.length >= 2) byId('products').prepend(element('p', zohoSearch.error || 'Searching Zoho…', 'search-status'));
   renderBill();
 }
@@ -313,8 +315,13 @@ function renderBill() {
   bill.querySelector('[type=submit]').disabled = !cart.size || discount > subtotal;
 }
 
+function noStallStock() {
+  return zohoTransfers ? 'No stock at the stall yet. The admin can send stock under Move stock.'
+    : 'No stock at the stall yet. Move stock to the stall location in Zoho Books; it shows here within 30 minutes.';
+}
+
 function updateTabs() {
-  for (const tab of document.querySelectorAll('[data-admin]')) tab.hidden = role !== 'admin' || (tab.hasAttribute('data-zoho') && !zohoMode);
+  for (const tab of document.querySelectorAll('[data-admin]')) tab.hidden = role !== 'admin' || (tab.hasAttribute('data-zoho') && !zohoMode) || (tab.hasAttribute('data-transfers') && !zohoTransfers);
   for (const node of document.querySelectorAll('[data-admin-only]')) node.hidden = role !== 'admin';
   const current = document.querySelector('nav button[aria-pressed=true]');
   if (current?.hidden) selectView('checkout');
@@ -349,7 +356,7 @@ function renderZohoStock() {
     }
     return row;
   }));
-  if (!state.products.length) byId('zoho-list').append(element('p', 'No stock at the stall yet. The admin can send stock under Move stock.'));
+  if (!state.products.length) byId('zoho-list').append(element('p', noStallStock()));
 }
 
 const zohoStates = {
@@ -552,8 +559,9 @@ function startReturn(sale) {
 const updates = new BroadcastChannel('slowlife-stall-pos');
 async function refresh() {
   state = await transaction();
-  if (zohoMode !== !!state.zoho) {
+  if (zohoMode !== !!state.zoho || zohoTransfers !== !!state.transfers) {
     zohoMode = !!state.zoho;
+    zohoTransfers = !!state.transfers;
     updateTabs();
   }
   renderCheckout();

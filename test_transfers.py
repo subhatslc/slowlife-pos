@@ -397,9 +397,23 @@ class TransferTest(ZohoServerTest):
         self.fake.items[LAVENDER]["stock"][STALL] = 5
 
 
-class BooksTransferTest(TransferTest):
-    """Moving stock while the rest of the POS uses Zoho Books."""
+class BooksOnlyTest(ZohoServerTest):
     app = "books"
+
+    def test_nothing_reaches_zoho_inventory(self):
+        catalog = self.request("GET", "/api/catalog", self.admin)[1]
+        self.assertFalse(catalog["transfers"])
+        for status, data in (self.request("GET", "/api/transfers", self.admin)[:2], self.move("to-stall", [(PEPPERMINT, 1)])):
+            self.assertEqual(status, 400)
+            self.assertIn("inside Zoho Books", data["error"])
+        with self.assertRaises(zoho.ZohoError):
+            self.sync.transfer(str(uuid4()), "to-stall", MAIN, [{"itemId": PEPPERMINT, "quantity": 1}])
+        self.sell_at_stall(PEPPERMINT, 2)
+        self.sync.post_pending()
+        self.request("GET", "/api/zoho/search?q=pepper", self.cashier)
+        self.sync.refresh_catalog(full=False)
+        self.assertEqual(self.stall_catalog()[PEPPERMINT], 10)
+        self.assertEqual({path.split("/")[1] for _, path, _ in self.fake.calls}, {"oauth", "books"})
 
 
 if __name__ == "__main__":

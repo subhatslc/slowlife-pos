@@ -66,12 +66,12 @@ sample data and keep the ledger file and passwords private.
 Run the billing and scanner checks with `npm test`, and the server and Zoho
 checks with `py -m unittest test_server test_zoho test_transfers test_search test_prefix` on Windows.
 
-## Connect Zoho Inventory (optional)
+## Connect Zoho Books (optional)
 
 Without Zoho, the POS works as before: stock is typed in under **Stall stock**
 on each device. When Zoho is connected:
 
-- Products, prices and stock come from one **stall location** in Zoho Inventory
+- Products, prices and stock come from one **stall location** in Zoho Books
   and are shared by every device. Sales lower stock in the POS straight away,
   and the POS re-reads Zoho every 30 minutes.
   Up to 50 products are read per API call. If the organisation's daily Zoho
@@ -110,7 +110,7 @@ on each device. When Zoho is connected:
   the background, and Zoho itself is searched when nothing matches. Without
   internet, search shows stall stock only. Products without a SKU in Zoho are
   not shown.
-- **Move stock** (admin only) creates Zoho transfer orders without opening Zoho:
+- **Move stock** (admin only, older Zoho Inventory connections) creates Zoho transfer orders without opening Zoho:
   **Send stock to the stall** from another location before an event, and
   **Return leftovers from the stall** afterwards (**Fill in all leftovers**
   enters everything still at the stall). Each transfer is marked as received
@@ -121,14 +121,16 @@ on each device. When Zoho is connected:
 - Barcodes are read from the Zoho item's EAN/UPC/ISBN field. The admin can also
   set a barcode under **Stall stock**; it applies on every device.
 
-### Zoho Books or Zoho Inventory
+### Zoho Books only
 
-Setup asks which app to connect through. With `books`, products, stock,
-invoices and payments use the Zoho Books API and its daily limit; only
-**Move stock** uses Zoho Inventory for the transfer order itself. Both apps
-must be linked in the same organisation. An older connection stays on Zoho
-Inventory: to change, run `py server.py --zoho-setup` and answer `n` to the
-saved sign-in, because Books needs a code with its own scope.
+Setup connects the POS to Zoho Books and the POS then makes no Zoho Inventory
+calls. Zoho has no documented Books API for transfer orders, so **Move stock**
+is hidden: create the transfer order inside Zoho Books. With up to 1,000
+products, each 30-minute check covers every product, so moved stock shows up by
+itself; **Stall stock → Refresh all from Zoho** shows it sooner.
+
+A connection made before this change stays on Zoho Inventory, with **Move
+stock**, until `py server.py --zoho-setup` is run again.
 
 ### Before connecting (needs a Zoho admin)
 
@@ -150,7 +152,7 @@ saved sign-in, because Books needs a code with its own scope.
    choose 10 minutes, and paste the code into the prompt. Choose your
    organisation, the stall location and the walk-in customer.
 3. Start the POS again with `py server.py`. It prints
-   "Connected through Zoho Books" (or Zoho Inventory). The first stock read checks every item, which can
+   "Connected through Zoho Books". The first stock read checks every item, which can
    take a few minutes for a large catalogue (Zoho allows about 100 requests a
    minute).
 4. Sign in as admin and open **Zoho sync** and **Stall stock** to check.

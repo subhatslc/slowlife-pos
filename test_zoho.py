@@ -374,13 +374,18 @@ class BooksSyncTest(ZohoSyncTest):
         self.assertEqual(self.sync.statuses([sale["id"]])[sale["id"]]["state"], "paid")
         self.assertEqual({path.split("/")[1] for _, path, _ in self.fake.calls}, {"oauth", "books"})
 
-    def test_inventory_limit_stops_only_moving_stock(self):
+    def test_stock_moved_inside_books_shows_at_the_next_check(self):
         self.sync.refresh_catalog(full=True)
-        self.fake.limited = "inventory"
-        with self.assertRaisesRegex(zoho.ZohoLimitError, "Zoho Inventory's daily API limit"):
-            self.sync.transfer(str(uuid4()), "to-stall", MAIN, [{"itemId": "11", "quantity": 1}])
-        self.sync.refresh_catalog(full=False)
-        self.assertIsNone(self.sync.summary()["catalogError"])
+        self.sync.config["stock_refresh_minutes"] = 0
+        self.sync.start()
+        self.addCleanup(self.sync.wake.set)
+        self.addCleanup(self.sync.stop.set)
+        self.fake.items["13"]["stock"][STALL] = 4  # was not at the stall before
+        deadline = time.monotonic() + 5
+        while len(self.sync.catalog()) < 3 and time.monotonic() < deadline:
+            self.sync.wake.set()
+            time.sleep(0.05)
+        self.assertEqual({p["sku"]: p["stock"] for p in self.sync.catalog()}["WH1"], 4)
 
     def test_missing_location_stock_is_an_error_not_zero(self):
         self.sync.refresh_catalog(full=True)
@@ -419,34 +424,31 @@ class SetupTest(unittest.TestCase):
         return prompts, output.getvalue()
 
     def test_full_setup(self):
-        _, output = self.run_setup(["inventory", "id", "secret", "good-code", "1", "1", "Stall Walk-in Customer", "1", "y"])
+        _, output = self.run_setup(["id", "secret", "good-code", "1", "1", "Stall Walk-in Customer", "1", "y"])
         config = zoho.load_config(self.path)
         self.assertEqual((config["organization_id"], config["location_id"], config["customer_id"], config["refresh_token"]),
                          ("1", STALL, "77", "saved-refresh"))
         self.assertIn("Customer: Stall Walk-in Customer", output)
 
-    def test_setup_through_books(self):
-        _, output = self.run_setup(["Books", "id", "secret", "good-code", "1", "1", "walk", "1", "y"])
-        config = zoho.load_config(self.path)
-        self.assertEqual((config["app"], config["location_id"], config["customer_id"]), ("books", STALL, "77"))
-        self.assertIn("ZohoBooks.fullaccess.all,ZohoInventory.FullAccess.all", output)
-        self.assertIn(("GET", "/books/v3/organizations"), [call[:2] for call in self.fake.calls])
-
-    def test_setup_through_books_when_the_inventory_limit_is_used_up(self):
+    def test_setup_uses_only_books(self):
         self.fake.limited = "inventory"
-        _, output = self.run_setup(["books", "id", "secret", "good-code", "1", "1", "walk", "1", "y"])
-        self.assertIn("Could not check Zoho Inventory", output)
+        _, output = self.run_setup(["id", "secret", "good-code", "1", "1", "walk", "1", "y"])
         self.assertEqual(zoho.load_config(self.path)["app"], "books")
+        self.assertIn("ZohoBooks.fullaccess.all", output)
+        self.assertNotIn("Inventory", output)
+        self.assertEqual({call[1].split("/")[1] for call in self.fake.calls}, {"oauth", "books"})
 
-    def test_older_settings_stay_on_inventory(self):
-        self.run_setup(["inventory", "id", "secret", "good-code", "1", "1", "walk", "1", "y"])
-        saved = json.loads(self.path.read_text())
-        del saved["app"]
-        self.path.write_text(json.dumps(saved))
+    def test_older_inventory_connection_keeps_working_until_setup_replaces_it(self):
+        old = {"client_id": "a", "client_secret": "b", "refresh_token": "old", "organization_id": "1", "location_id": STALL, "customer_id": "77"}
+        self.path.write_text(json.dumps(old))
         self.assertEqual(zoho.load_config(self.path)["app"], "inventory")
+        prompts, _ = self.run_setup(["id", "secret", "good-code", "1", "1", "walk", "1", "y"])
+        self.assertFalse(any("already saved" in prompt for prompt in prompts))  # its sign-in cannot use Books
+        config = zoho.load_config(self.path)
+        self.assertEqual((config["app"], config["refresh_token"]), ("books", "saved-refresh"))
 
     def test_lists_leave_out_suppliers_and_inactive_locations(self):
-        prompts, output = self.run_setup(["inventory", "id", "secret", "good-code", "1", "2", "walk", "1", "n"])
+        prompts, output = self.run_setup(["id", "secret", "good-code", "1", "2", "walk", "1", "n"])
         self.assertIn("1. Stall Walk-in Customer", output)
         self.assertNotIn("Walker Oils", output)   # a supplier, not a customer
         self.assertNotIn("Asha Retail", output)   # matched only on its notes
@@ -455,12 +457,12 @@ class SetupTest(unittest.TestCase):
         self.assertEqual((config["location_id"], config["prices_include_gst"]), (MAIN, False))
 
     def test_customer_not_found_then_found_on_second_try(self):
-        _, output = self.run_setup(["inventory", "id", "secret", "good-code", "1", "1", "Counter sale", "y", "walk-in", "1", "y"])
+        _, output = self.run_setup(["id", "secret", "good-code", "1", "1", "Counter sale", "y", "walk-in", "1", "y"])
         self.assertIn("No active customer matching 'Counter sale'", output)
         self.assertEqual(zoho.load_config(self.path)["customer_id"], "77")
 
     def test_paused_setup_resumes_without_a_new_code(self):
-        _, output = self.run_setup(["inventory", "id", "secret", "good-code", "1", "1", "Counter sale", "n"])
+        _, output = self.run_setup(["id", "secret", "good-code", "1", "1", "Counter sale", "n"])
         self.assertIn("Setup paused", output)
         with self.assertRaises(SystemExit):
             zoho.load_config(self.path)  # not usable until finished, so the POS will not start half-connected
@@ -470,7 +472,7 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(zoho.load_config(self.path)["customer_id"], "77")
 
     def test_rejected_code_saves_nothing(self):
-        _, output = self.run_setup(["inventory", "id", "secret", "old-code"])
+        _, output = self.run_setup(["id", "secret", "old-code"])
         self.assertIn("did not accept the code", output)
         self.assertFalse(self.path.exists())
 
