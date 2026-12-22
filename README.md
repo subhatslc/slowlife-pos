@@ -121,6 +121,15 @@ on each device. When Zoho is connected:
 - Barcodes are read from the Zoho item's EAN/UPC/ISBN field. The admin can also
   set a barcode under **Stall stock**; it applies on every device.
 
+### Zoho Books or Zoho Inventory
+
+Setup asks which app to connect through. With `books`, products, stock,
+invoices and payments use the Zoho Books API and its daily limit; only
+**Move stock** uses Zoho Inventory for the transfer order itself. Both apps
+must be linked in the same organisation. An older connection stays on Zoho
+Inventory: to change, run `py server.py --zoho-setup` and answer `n` to the
+saved sign-in, because Books needs a code with its own scope.
+
 ### Before connecting (needs a Zoho admin)
 
 1. Check GST: gear icon → Taxes → GST Settings (GSTIN and state), and that each
@@ -137,11 +146,11 @@ on each device. When Zoho is connected:
 1. Stop the POS server (Ctrl+C), then run `py server.py --zoho-setup`.
 2. Follow the prompts. In short: open https://api-console.zoho.in, choose
    **Add Client → Self Client → Create**, copy the Client ID and Client Secret,
-   then on **Generate Code** enter the scope `ZohoInventory.FullAccess.all`,
+   then on **Generate Code** enter the scope that setup shows,
    choose 10 minutes, and paste the code into the prompt. Choose your
    organisation, the stall location and the walk-in customer.
 3. Start the POS again with `py server.py`. It prints
-   "Zoho Inventory connected". The first stock read checks every item, which can
+   "Connected through Zoho Books" (or Zoho Inventory). The first stock read checks every item, which can
    take a few minutes for a large catalogue (Zoho allows about 100 requests a
    minute).
 4. Sign in as admin and open **Zoho sync** and **Stall stock** to check.

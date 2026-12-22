@@ -634,7 +634,7 @@ def main():
     with POSServer(args.port, ledger, sync) as server:
         if sync:
             sync.start()
-            print("Zoho Inventory connected. Stall stock and invoices sync in the background.", flush=True)
+            print(f"Connected through {zoho.APPS[config['app']][0]}. Stall stock and invoices sync in the background.", flush=True)
         else:
             print("Zoho Inventory not connected (stock is managed in the POS). Run with --zoho-setup to connect.", flush=True)
         print(f"Slow Life Co. POS is running at http://127.0.0.1:{args.port}", flush=True)

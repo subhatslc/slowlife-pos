@@ -21,6 +21,7 @@ PEPPERMINT, LAVENDER, WAREHOUSE_ONLY = "11", "12", "13"
 
 class ZohoServerTest(unittest.TestCase):
     """The real POS server connected to the fake Zoho, with an admin and a cashier signed in."""
+    app = "inventory"
 
     def setUp(self):
         self.fake = FakeZoho()
@@ -32,7 +33,7 @@ class ZohoServerTest(unittest.TestCase):
         self.addCleanup(files.cleanup)
         config_path = Path(files.name) / "zoho.json"
         config_path.write_text(json.dumps({
-            "client_id": "id", "client_secret": "secret", "refresh_token": "refresh", "organization_id": "1",
+            "app": self.app, "client_id": "id", "client_secret": "secret", "refresh_token": "refresh", "organization_id": "1",
             "location_id": STALL, "customer_id": "77", "accounts_url": base, "api_url": base,
         }))
         config = zoho.load_config(config_path)
@@ -394,6 +395,11 @@ class TransferTest(ZohoServerTest):
         self.sync.refresh_catalog(full=False)
         self.assertEqual(self.stall_catalog()[LAVENDER], 5)
         self.fake.items[LAVENDER]["stock"][STALL] = 5
+
+
+class BooksTransferTest(TransferTest):
+    """Moving stock while the rest of the POS uses Zoho Books."""
+    app = "books"
 
 
 if __name__ == "__main__":

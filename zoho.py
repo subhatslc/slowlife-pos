@@ -23,6 +23,8 @@ FINISHED = ("paid", "skipped")
 MAX_ATTEMPTS = 6
 BULK_SIZE = 50          # items read with one API call
 LIMIT_PAUSE = 30 * 60   # seconds without API calls after Zoho's daily limit is reached
+APPS = {"books": ("Zoho Books", "/books/v3"), "inventory": ("Zoho Inventory", "/inventory/v1")}
+SCOPES = {"books": "ZohoBooks.fullaccess.all,ZohoInventory.FullAccess.all", "inventory": "ZohoInventory.FullAccess.all"}
 
 
 class ZohoError(Exception):
@@ -33,6 +35,10 @@ class ZohoError(Exception):
 
 class ZohoLimitError(ZohoError):
     """The organisation's daily API allowance is used up; nothing will work until Zoho resets it."""
+
+    def __init__(self, message, until):
+        self.until = until
+        super().__init__(message)
 
 
 class ZohoPausedError(ZohoError):
@@ -54,6 +60,9 @@ def load_config(path):
         raise SystemExit(f"{path} is missing: {', '.join(missing)}. Run: py server.py --zoho-setup")
     config.setdefault("accounts_url", INDIA_ACCOUNTS)
     config.setdefault("api_url", INDIA_API)
+    config.setdefault("app", "inventory")
+    if config["app"] not in APPS:
+        raise SystemExit(f'{path}: "app" must be "books" or "inventory".')
     config.setdefault("prices_include_gst", True)
     config.setdefault("payment_modes", DEFAULT_PAYMENT_MODES)
     config.setdefault("payment_accounts", {})
@@ -90,13 +99,17 @@ class ZohoClient:
         self.lock = threading.Lock()
         self.min_interval = min_interval  # Zoho allows about 100 calls a minute per organisation.
         self.last_call = 0
-        self.paused_until = 0  # time.time() until which no calls are made, after the daily limit
-        self.limit_message = ""
+        self.paused_until = {}  # app -> time.time() until which it is not called, after its daily limit
+        self.limit_message = {}
         self.paused = False  # set by the admin's Pause Zoho sync button
 
     def resume(self):
         """Try Zoho again now, even if the daily limit was reached a moment ago."""
-        self.paused_until = 0
+        self.paused_until = {}
+
+    def app_for(self, path):
+        # Transfer orders are a Zoho Inventory feature, so moving stock always goes through Zoho Inventory.
+        return "inventory" if path.startswith("/transferorders") else self.config.get("app", "inventory")
 
     def access_token(self):
         if self.token and time.monotonic() < self.token_expires:
@@ -112,7 +125,7 @@ class ZohoClient:
         self.token_expires = time.monotonic() + int(data.get("expires_in", 3600)) - 120
         return self.token
 
-    def send(self, request):
+    def send(self, request, app="inventory"):
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 return json.loads(response.read() or b"{}")
@@ -124,10 +137,10 @@ class ZohoClient:
             message = body.get("message") or body.get("error") or f"HTTP {error.code}"
             # Code 45 is the daily limit; the per-minute limit (code 44) clears by itself.
             if str(body.get("code")) == "45" or "maximum call rate limit" in str(message):
-                self.paused_until = time.time() + LIMIT_PAUSE
-                self.limit_message = (f"Zoho's daily API limit is used up ({message}). The POS keeps the last stock it read "
-                                      "and tries again every 30 minutes.")
-                raise ZohoLimitError(self.limit_message) from None
+                self.paused_until[app] = time.time() + LIMIT_PAUSE
+                self.limit_message[app] = (f"{APPS[app][0]}'s daily API limit is used up ({message}). The POS keeps the last "
+                                           "stock it read and tries again every 30 minutes.")
+                raise ZohoLimitError(self.limit_message[app], self.paused_until[app]) from None
             # 4xx other than rate limits and expired sign-ins will not fix themselves on retry.
             retry = error.code in (401, 408, 429) or error.code >= 500
             if error.code == 401:
@@ -137,22 +150,23 @@ class ZohoClient:
             raise ZohoError(f"Zoho unreachable: {error}") from None
 
     def call(self, method, path, params=None, body=None):
+        app = self.app_for(path)
         with self.lock:
             if self.paused:
                 raise ZohoPausedError()
-            if time.time() < self.paused_until:
-                raise ZohoLimitError(self.limit_message)
+            if time.time() < self.paused_until.get(app, 0):
+                raise ZohoLimitError(self.limit_message[app], self.paused_until[app])
             wait = self.last_call + self.min_interval - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
             self.last_call = time.monotonic()
             query = {"organization_id": self.config["organization_id"], **(params or {})}
-            url = f"{self.config['api_url']}/inventory/v1{path}?{urllib.parse.urlencode(query)}"
+            url = f"{self.config['api_url']}{APPS[app][1]}{path}?{urllib.parse.urlencode(query)}"
             data = None if body is None else json.dumps(body).encode()
             request = urllib.request.Request(url, data=data, method=method, headers={
                 "Authorization": "Zoho-oauthtoken " + self.access_token(), "Content-Type": "application/json",
             })
-            result = self.send(request)
+            result = self.send(request, app)
         if result.get("code", 0) != 0:
             raise ZohoError("Zoho: " + str(result.get("message", "request failed")), retry=False)
         return result
@@ -168,6 +182,7 @@ class ZohoClient:
 
     def items(self, item_ids):
         """Full item details, many items per API call. Reading items one by one can use up the daily limit."""
+        located = False
         for start in range(0, len(item_ids), BULK_SIZE):
             batch = [str(item_id) for item_id in item_ids[start:start + BULK_SIZE]]
             try:
@@ -177,6 +192,11 @@ class ZohoClient:
                     raise
                 found = []  # for example one deleted item in the batch: read these one by one
             details = {str(item.get("item_id")): item for item in found if all(key in item for key in ("name", "rate", "locations"))}
+            located = located or bool(details)
+            if len(found) > 1 and not located:
+                # Never show everything as out of stock, or spend a call per item, because of a Zoho setting.
+                raise ZohoError(f"{APPS[self.app_for('/itemdetails')][0]} did not give stock for each location. "
+                                "Check that stock tracking and locations are turned on.", retry=False)
             for item_id in batch:
                 yield details.get(item_id) or self.call("GET", f"/items/{item_id}")["item"]
 
@@ -602,6 +622,7 @@ class ZohoSync:
         day = datetime.fromisoformat(sale["time"]).astimezone(INDIA).date().isoformat()
         if not state["invoice_id"]:
             found = self.client.call("GET", "/invoices", {"reference_number": reference}).get("invoices", [])
+            found = [entry for entry in found if entry.get("reference_number") == reference]
             if found:
                 invoice = found[0]
             else:
@@ -665,7 +686,7 @@ class ZohoSync:
                 return  # sales stay as they are and carry on after resuming
             except ZohoLimitError as error:
                 # Not the sale's fault: keep it waiting without using up its attempts.
-                self.record(sale["id"], state="retrying", message=str(error), next_try=self.client.paused_until)
+                self.record(sale["id"], state="retrying", message=str(error), next_try=error.until)
             except ZohoError as error:
                 attempts = self.record(sale["id"])["attempts"] + 1
                 give_up = not error.retry or attempts >= MAX_ATTEMPTS
@@ -781,9 +802,14 @@ def setup(config_path, ask=input):
     if saved.get("refresh_token") and ask("A Zoho sign-in is already saved. Use it? (y/n): ").strip().lower() != "n":
         config = saved
     else:
-        print("1. Open https://api-console.zoho.in, choose Add Client -> Self Client -> Create.")
+        print("The POS can use the API allowance of Zoho Books or of Zoho Inventory. Books needs both apps in")
+        print("the same organisation; moving stock between locations still goes through Zoho Inventory.")
+        app = ""
+        while app not in APPS:
+            app = ask("Connect through (books/inventory): ").strip().lower()
+        print("\n1. Open https://api-console.zoho.in, choose Add Client -> Self Client -> Create.")
         print("2. Copy the Client ID and Client Secret into the prompts below.")
-        print("3. On the Generate Code tab enter the scope  ZohoInventory.FullAccess.all")
+        print("3. On the Generate Code tab enter the scope  " + SCOPES[app])
         print("   choose 10 minutes, add a description, click Create and copy the code.\n")
         client_id = ask("Client ID: ").strip()
         client_secret = ask("Client Secret: ").strip()
@@ -794,11 +820,13 @@ def setup(config_path, ask=input):
         if "refresh_token" not in tokens:
             raise SystemExit("Zoho did not accept the code: " + str(tokens.get("error", tokens)) +
                              "\nCodes expire after the time you chose. Generate a new one and run setup again.")
-        config = {"client_id": client_id, "client_secret": client_secret, "refresh_token": tokens["refresh_token"],
+        config = {"app": app, "client_id": client_id, "client_secret": client_secret, "refresh_token": tokens["refresh_token"],
                   "accounts_url": INDIA_ACCOUNTS, "api_url": tokens.get("api_domain", INDIA_API)}
         save_config(path, config)
     config["organization_id"] = config.get("organization_id") or "x"
     client = ZohoClient(config, min_interval=0)
+    app = config.get("app", "inventory")
+    print(f"\nConnecting through {APPS[app][0]}.")
 
     def choose(label, options):
         for number, (_, name) in enumerate(options, 1):
@@ -809,10 +837,10 @@ def setup(config_path, ask=input):
                 return options[int(answer) - 1]
 
     organizations = client.send(urllib.request.Request(
-        config["api_url"] + "/inventory/v1/organizations",
-        headers={"Authorization": "Zoho-oauthtoken " + client.access_token()})).get("organizations", [])
+        config["api_url"] + APPS[app][1] + "/organizations",
+        headers={"Authorization": "Zoho-oauthtoken " + client.access_token()}), app).get("organizations", [])
     if not organizations:
-        raise SystemExit("No Zoho Inventory organisation is available to this user.")
+        raise SystemExit("No Zoho organisation is available to this user.")
     print("\nOrganisations:")
     org_id, org_name = choose("organisation", [(str(o["organization_id"]), o["name"]) for o in organizations])
     config["organization_id"] = org_id
@@ -821,6 +849,16 @@ def setup(config_path, ask=input):
     print("\nLocations. Choose where the stall sells from: a separate stall location, or your main location")
     print("if you decided to sell from it directly.")
     location_id, location_name = choose("stall location", locations)
+    if app == "books":
+        # Moving stock uses Zoho Inventory with the same IDs, so both apps must share the organisation.
+        try:
+            shared = ZohoClient({**config, "app": "inventory"}, min_interval=0).call("GET", "/locations").get("locations", [])
+        except ZohoError as error:
+            print(f"\nCould not check Zoho Inventory ({error}). Selling works through Zoho Books; try Move stock later.")
+        else:
+            if location_id not in {str(loc["location_id"]) for loc in shared}:
+                raise SystemExit("This location is in Zoho Books but not in Zoho Inventory, so the two are not linked. "
+                                 "Link them in Zoho, or run setup again and choose inventory.")
     config["location_id"] = location_id
     save_config(path, config)
     while True:

@@ -43,7 +43,7 @@ class FakeZoho(ThreadingHTTPServer):
                           {"location_id": MAIN, "location_name": "Main", "status": "active"},
                           {"location_id": "902", "location_name": "Old godown", "status": "inactive"}]
         self.transfer_orders = {}
-        self.limited = False           # the daily API limit is used up
+        self.limited = False           # the daily API limit is used up: True, or one app ("books")
         self.down = False              # every API call fails with 503
         self.lose_create_reply = False  # transfer order is created, but the reply is lost
         self.fail_mark = False          # mark-as-received fails once
@@ -55,10 +55,23 @@ class FakeZoho(ThreadingHTTPServer):
         ]
         self.codes = {"good-code"}
 
+    def over_limit(self, path):
+        return self.limited is True or bool(self.limited) and path.startswith(f"/{self.limited}/")
+
     def details(self, item_id):
         item = self.items[item_id]
         locations = [{"location_id": loc, "location_stock_on_hand": str(qty)} for loc, qty in item["stock"].items()]
         return {**{k: v for k, v in item.items() if k != "stock"}, "locations": locations}
+
+
+LIMIT_REPLY = {"code": 45, "message": "The API call for this organization has exceeded the maximum call rate limit of 7,500"}
+
+
+def shared_path(url):
+    """Zoho Books answers like Zoho Inventory for the same organisation, but has no transfer orders."""
+    if url.path.startswith("/books/v3/") and "transferorders" not in url.path:
+        return url._replace(path=url.path.replace("/books/v3/", "/inventory/v1/", 1))
+    return url
 
 
 class FakeHandler(BaseHTTPRequestHandler):
@@ -88,6 +101,9 @@ class FakeHandler(BaseHTTPRequestHandler):
                                    "api_domain": f"http://127.0.0.1:{server.server_port}"})
             return self.reply({"access_token": "token", "expires_in": 3600})
         assert self.headers["Authorization"] == "Zoho-oauthtoken token"
+        if server.over_limit(url.path):
+            return self.reply(LIMIT_REPLY, 429)
+        url = shared_path(url)
         if server.down:
             return self.reply({"code": 1, "message": "Service unavailable"}, 503)
         if url.path == "/inventory/v1/transferorders":
@@ -155,8 +171,9 @@ class FakeHandler(BaseHTTPRequestHandler):
         server = self.server
         server.calls.append(("GET", url.path, query))
         parts = url.path.split("/")
-        if server.limited:
-            return self.reply({"code": 45, "message": "The API call for this organization has exceeded the maximum call rate limit of 7,500"}, 429)
+        if server.over_limit(url.path):
+            return self.reply(LIMIT_REPLY, 429)
+        url = shared_path(url)
         if server.down and url.path != "/oauth/v2/token":
             return self.reply({"code": 1, "message": "Service unavailable"}, 503)
         if url.path == "/inventory/v1/organizations":
@@ -198,6 +215,8 @@ class FakeHandler(BaseHTTPRequestHandler):
 
 
 class ZohoSyncTest(unittest.TestCase):
+    app = "inventory"
+
     def setUp(self):
         self.fake = FakeZoho()
         threading.Thread(target=self.fake.serve_forever, daemon=True).start()
@@ -208,7 +227,7 @@ class ZohoSyncTest(unittest.TestCase):
         self.addCleanup(files.cleanup)
         path = Path(files.name) / "zoho.json"
         path.write_text(json.dumps({
-            "client_id": "id", "client_secret": "secret", "refresh_token": "refresh", "organization_id": "1",
+            "app": self.app, "client_id": "id", "client_secret": "secret", "refresh_token": "refresh", "organization_id": "1",
             "location_id": STALL, "customer_id": "77", "accounts_url": base, "api_url": base,
         }))
         self.config = zoho.load_config(path)
@@ -241,7 +260,7 @@ class ZohoSyncTest(unittest.TestCase):
         self.assertEqual(len(self.sync.catalog()), 122)
         self.fake.calls.clear()
         self.sync.refresh_catalog(full=False)
-        self.assertEqual([path for _, path, _ in self.fake.calls], ["/inventory/v1/itemdetails"] * 3)
+        self.assertEqual([path for _, path, _ in self.fake.calls], [zoho.APPS[self.app][1] + "/itemdetails"] * 3)
 
     def test_daily_limit_pauses_calls_and_keeps_stock_and_sales(self):
         self.sync.refresh_catalog(full=True)
@@ -342,6 +361,37 @@ class ZohoSyncTest(unittest.TestCase):
         self.assertEqual(self.fake.invoices, {})
 
 
+class BooksSyncTest(ZohoSyncTest):
+    """Everything above again, connected through Zoho Books."""
+    app = "books"
+
+    def test_selling_uses_only_books(self):
+        self.sync.refresh_catalog(full=True)
+        self.fake.limited = "inventory"
+        sale = self.sell([{"sku": "PEP10", "name": "Peppermint", "price": 35000, "quantity": 1, "zoho": "11"}])
+        self.sync.post_pending()
+        self.sync.search("pepper")
+        self.assertEqual(self.sync.statuses([sale["id"]])[sale["id"]]["state"], "paid")
+        self.assertEqual({path.split("/")[1] for _, path, _ in self.fake.calls}, {"oauth", "books"})
+
+    def test_inventory_limit_stops_only_moving_stock(self):
+        self.sync.refresh_catalog(full=True)
+        self.fake.limited = "inventory"
+        with self.assertRaisesRegex(zoho.ZohoLimitError, "Zoho Inventory's daily API limit"):
+            self.sync.transfer(str(uuid4()), "to-stall", MAIN, [{"itemId": "11", "quantity": 1}])
+        self.sync.refresh_catalog(full=False)
+        self.assertIsNone(self.sync.summary()["catalogError"])
+
+    def test_missing_location_stock_is_an_error_not_zero(self):
+        self.sync.refresh_catalog(full=True)
+        self.fake.details = lambda item_id: {k: v for k, v in self.fake.items[item_id].items() if k != "stock"}
+        self.fake.calls.clear()
+        self.sync.refresh_catalog(full=False)
+        self.assertIn("stock tracking", self.sync.summary()["catalogError"])
+        self.assertEqual(len(self.sync.catalog()), 2)
+        self.assertEqual(len(self.fake.calls), 1)
+
+
 class SetupTest(unittest.TestCase):
     def setUp(self):
         self.fake = FakeZoho()
@@ -369,14 +419,34 @@ class SetupTest(unittest.TestCase):
         return prompts, output.getvalue()
 
     def test_full_setup(self):
-        _, output = self.run_setup(["id", "secret", "good-code", "1", "1", "Stall Walk-in Customer", "1", "y"])
+        _, output = self.run_setup(["inventory", "id", "secret", "good-code", "1", "1", "Stall Walk-in Customer", "1", "y"])
         config = zoho.load_config(self.path)
         self.assertEqual((config["organization_id"], config["location_id"], config["customer_id"], config["refresh_token"]),
                          ("1", STALL, "77", "saved-refresh"))
         self.assertIn("Customer: Stall Walk-in Customer", output)
 
+    def test_setup_through_books(self):
+        _, output = self.run_setup(["Books", "id", "secret", "good-code", "1", "1", "walk", "1", "y"])
+        config = zoho.load_config(self.path)
+        self.assertEqual((config["app"], config["location_id"], config["customer_id"]), ("books", STALL, "77"))
+        self.assertIn("ZohoBooks.fullaccess.all,ZohoInventory.FullAccess.all", output)
+        self.assertIn(("GET", "/books/v3/organizations"), [call[:2] for call in self.fake.calls])
+
+    def test_setup_through_books_when_the_inventory_limit_is_used_up(self):
+        self.fake.limited = "inventory"
+        _, output = self.run_setup(["books", "id", "secret", "good-code", "1", "1", "walk", "1", "y"])
+        self.assertIn("Could not check Zoho Inventory", output)
+        self.assertEqual(zoho.load_config(self.path)["app"], "books")
+
+    def test_older_settings_stay_on_inventory(self):
+        self.run_setup(["inventory", "id", "secret", "good-code", "1", "1", "walk", "1", "y"])
+        saved = json.loads(self.path.read_text())
+        del saved["app"]
+        self.path.write_text(json.dumps(saved))
+        self.assertEqual(zoho.load_config(self.path)["app"], "inventory")
+
     def test_lists_leave_out_suppliers_and_inactive_locations(self):
-        prompts, output = self.run_setup(["id", "secret", "good-code", "1", "2", "walk", "1", "n"])
+        prompts, output = self.run_setup(["inventory", "id", "secret", "good-code", "1", "2", "walk", "1", "n"])
         self.assertIn("1. Stall Walk-in Customer", output)
         self.assertNotIn("Walker Oils", output)   # a supplier, not a customer
         self.assertNotIn("Asha Retail", output)   # matched only on its notes
@@ -385,12 +455,12 @@ class SetupTest(unittest.TestCase):
         self.assertEqual((config["location_id"], config["prices_include_gst"]), (MAIN, False))
 
     def test_customer_not_found_then_found_on_second_try(self):
-        _, output = self.run_setup(["id", "secret", "good-code", "1", "1", "Counter sale", "y", "walk-in", "1", "y"])
+        _, output = self.run_setup(["inventory", "id", "secret", "good-code", "1", "1", "Counter sale", "y", "walk-in", "1", "y"])
         self.assertIn("No active customer matching 'Counter sale'", output)
         self.assertEqual(zoho.load_config(self.path)["customer_id"], "77")
 
     def test_paused_setup_resumes_without_a_new_code(self):
-        _, output = self.run_setup(["id", "secret", "good-code", "1", "1", "Counter sale", "n"])
+        _, output = self.run_setup(["inventory", "id", "secret", "good-code", "1", "1", "Counter sale", "n"])
         self.assertIn("Setup paused", output)
         with self.assertRaises(SystemExit):
             zoho.load_config(self.path)  # not usable until finished, so the POS will not start half-connected
@@ -400,7 +470,7 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(zoho.load_config(self.path)["customer_id"], "77")
 
     def test_rejected_code_saves_nothing(self):
-        _, output = self.run_setup(["id", "secret", "old-code"])
+        _, output = self.run_setup(["inventory", "id", "secret", "old-code"])
         self.assertIn("did not accept the code", output)
         self.assertFalse(self.path.exists())
 
