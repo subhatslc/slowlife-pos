@@ -64,7 +64,7 @@ Deployment on Hostinger and live Zoho syncing require additional setup. Use
 sample data and keep the ledger file and passwords private.
 
 Run the billing and scanner checks with `npm test`, and the server and Zoho
-checks with `py -m unittest test_server test_zoho test_transfers` on Windows.
+checks with `py -m unittest test_server test_zoho test_transfers test_search` on Windows.
 
 ## Connect Zoho Inventory (optional)
 
@@ -85,6 +85,16 @@ on each device. When Zoho is connected:
 - Refunds are **not** sent to Zoho automatically. They are listed under
   **Zoho sync → Refunds to enter in Zoho**: create the sales return and credit
   note in Zoho, then click **Entered in Zoho**.
+- **Searching at checkout** (two or more letters) looks up every Zoho product
+  by name, SKU or barcode and shows its stock at each location, for example
+  `Stall 5 · Head Office 40`. Tapping a result adds it to the bill. It sells
+  from the stall if the stall has it, otherwise from the location with the most
+  stock ("Sells from Head Office"); that line's invoice then reduces stock at
+  that location, and the receipt shows "(from Head Office)". Results come from
+  the POS's copy of Zoho at once; figures older than ten minutes are re-read in
+  the background, and Zoho itself is searched when nothing matches. Without
+  internet, search shows stall stock only. Products without a SKU in Zoho are
+  not shown.
 - **Move stock** (admin only) creates Zoho transfer orders without opening Zoho:
   **Send stock to the stall** from another location before an event, and
   **Return leftovers from the stall** afterwards (**Fill in all leftovers**

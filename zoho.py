@@ -208,33 +208,123 @@ class ZohoSync:
             """, (str(item["item_id"]), item["name"][:120], (item.get("sku") or "")[:80], price, quantity, barcode, now(),
                   int(quantity > 0), json.dumps(locations)))
 
+    def uncounted(self):
+        """Stall-POS sales Zoho has not counted yet, by (item id or SKU, location) -> [(posted, quantity)]."""
+        stall = str(self.config["location_id"])
+        result = {}
+        with self.ledger.connect() as db:
+            since, = db.execute("SELECT value FROM meta WHERE key='zoho_since'").fetchone()
+            rows = db.execute("""
+                SELECT s.payload, z.posted FROM sales s LEFT JOIN zoho_sales z ON z.sale_id = s.id
+                WHERE COALESCE(z.state, 'pending') != 'skipped'
+            """).fetchall()
+        for payload, posted in rows:
+            sale = json.loads(payload)
+            if sale["time"] < since:
+                continue
+            for line in sale["items"]:
+                key = (line.get("zoho") or line["sku"], line.get("location") or stall)
+                result.setdefault(key, []).append((posted, line["quantity"]))
+        return result
+
+    @staticmethod
+    def remaining(stock, item_id, sku, location, checked, uncounted):
+        """Zoho's stock at a location, less POS sales Zoho had not counted when it was read."""
+        pending = uncounted.get((item_id, location), []) + uncounted.get((sku, location), [])
+        sold = sum(quantity for posted, quantity in pending if posted is None or posted > checked)
+        return max(stock - sold, 0)
+
     def catalog(self, everything=False):
         """Stall items with stock = Zoho stock minus stall sales Zoho had not counted when it was read."""
+        stall = str(self.config["location_id"])
         with self.ledger.connect() as db:
             items = db.execute(f"""
                 SELECT z.item_id, z.name, z.sku, z.price, z.stock, COALESCE(NULLIF(b.barcode, ''), z.barcode), z.checked, z.locations
                 FROM zoho_items z LEFT JOIN barcodes b ON b.item_id = z.item_id {"" if everything else "WHERE z.active=1"} ORDER BY z.name
             """).fetchall()
-            uncounted = {}
-            since, = db.execute("SELECT value FROM meta WHERE key='zoho_since'").fetchone()
-            for payload, posted in db.execute("""
-                SELECT s.payload, z.posted FROM sales s LEFT JOIN zoho_sales z ON z.sale_id = s.id
-                WHERE COALESCE(z.state, 'pending') != 'skipped'
-            """):
-                sale = json.loads(payload)
-                if sale["time"] < since:
-                    continue
-                for line in sale["items"]:
-                    uncounted.setdefault(line.get("zoho") or line["sku"], []).append((posted, line["quantity"]))
+        uncounted = self.uncounted()
         products = []
         for item_id, name, sku, price, stock, barcode, checked, locations in items:
-            pending = uncounted.get(item_id, []) + uncounted.get(sku, [])
-            sold = sum(quantity for posted, quantity in pending if posted is None or posted > checked)
-            product = {"sku": sku, "name": name, "price": price, "zoho": item_id, "barcode": barcode, "stock": max(stock - sold, 0)}
+            product = {"sku": sku, "name": name, "price": price, "zoho": item_id, "barcode": barcode,
+                       "stock": self.remaining(stock, item_id, sku, stall, checked, uncounted)}
             if everything:
-                product["locations"] = json.loads(locations)
+                product["locations"] = {loc: self.remaining(qty, item_id, sku, loc, checked, uncounted)
+                                        for loc, qty in json.loads(locations).items()}
             products.append(product)
         return products
+
+    # ---- checkout search ---------------------------------------------------------------------
+
+    def location_names(self):
+        """Active Zoho locations, cached for an hour."""
+        cached = self.status.get("locations")
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
+        names = {loc["id"]: loc["name"] for loc in self.locations()}
+        self.status["locations"] = (time.monotonic() + 3600, names)
+        return names
+
+    def search(self, text, limit=12):
+        """Find Zoho products by name, SKU or barcode, with stock at each location.
+
+        Answers from the POS's copy of Zoho at once. Products whose copy is over ten minutes old are
+        re-read from Zoho in the background; if nothing matches, Zoho itself is searched so products
+        added since the last full read are found too.
+        """
+        text = " ".join(text.split())[:60]
+        if len(text) < 2:
+            return {"items": [], "refreshing": False}
+        matches = self.search_saved(text, limit)
+        if not matches:
+            self.search_zoho(text)
+            matches = self.search_saved(text, limit)
+        stale = [m["zoho"] for m in matches if m["checked"] < stamp(time.time() - 600)][:6]
+        if stale and not self.status.get("freshening"):
+            self.status["freshening"] = True
+            threading.Thread(target=self.freshen, args=(stale,), daemon=True).start()
+        try:
+            names = self.location_names()
+        except ZohoError:
+            names = {}
+        stall = str(self.config["location_id"])
+        for match in matches:
+            stock = match.pop("locations")
+            known = [loc for loc in names if loc in stock] + [loc for loc in stock if loc not in names and stock[loc] > 0]
+            match["locations"] = [{"id": loc, "name": names.get(loc, "Location " + loc), "stock": stock[loc], "stall": loc == stall}
+                                  for loc in sorted(known, key=lambda loc: (loc != stall, names.get(loc, loc).lower()))]
+        return {"items": matches, "refreshing": bool(stale)}
+
+    def search_saved(self, text, limit):
+        words = text.lower().split()
+        found = []
+        for product in self.catalog(everything=True):
+            haystack = " ".join((product["name"], product["sku"], product["barcode"])).lower()
+            if all(word in haystack for word in words):
+                found.append(product)
+        exact = [p for p in found if text.lower() in (p["sku"].lower(), p["barcode"].lower())]
+        found = exact + [p for p in found if p not in exact]
+        with self.ledger.connect() as db:
+            checked = dict(db.execute("SELECT item_id, checked FROM zoho_items").fetchall())
+        return [{"zoho": p["zoho"], "sku": p["sku"], "name": p["name"], "price": p["price"], "barcode": p["barcode"],
+                 "locations": p["locations"], "checked": checked.get(p["zoho"], "")} for p in found[:limit]]
+
+    def search_zoho(self, text):
+        try:
+            listed = self.client.call("GET", "/items", {"search_text": text, "filter_by": "Status.Active", "per_page": 10}).get("items", [])
+            for item in [i for i in listed if i.get("product_type", "goods") == "goods" and i.get("sku")][:5]:
+                self.save_item(self.client.call("GET", f"/items/{item['item_id']}")["item"])
+        except ZohoError:
+            pass  # offline or rate-limited: the saved copy is the best answer for now
+
+    def freshen(self, item_ids):
+        try:
+            for item_id in item_ids:
+                try:
+                    self.save_item(self.client.call("GET", f"/items/{item_id}")["item"])
+                except ZohoError:
+                    return
+        finally:
+            self.status["freshening"] = False
 
     # ---- stock transfers (admin only) ------------------------------------------------------
 
@@ -349,13 +439,13 @@ class ZohoSync:
             db.execute(f"UPDATE zoho_transfers SET {', '.join(k + '=?' for k in fields)} WHERE id=?", (*fields.values(), transfer_id))
 
     def available(self, item_id, location):
-        """Units that can leave a location. For the stall, unsent POS sales are already gone."""
+        """Units that can leave a location: Zoho's stock there less POS sales Zoho has not counted yet."""
+        product = next((p for p in self.catalog(everything=True) if p["zoho"] == item_id), None)
+        if not product:
+            return 0
         if location == str(self.config["location_id"]):
-            product = next((p for p in self.catalog(everything=True) if p["zoho"] == item_id), None)
-            return product["stock"] if product else 0
-        with self.ledger.connect() as db:
-            row = db.execute("SELECT locations FROM zoho_items WHERE item_id=?", (item_id,)).fetchone()
-        return json.loads(row[0]).get(location, 0) if row else 0
+            return product["stock"]
+        return product["locations"].get(location, 0)
 
     def set_barcode(self, item_id, barcode):
         with self.ledger.connect() as db:
@@ -411,7 +501,7 @@ class ZohoSync:
                         raise ZohoError(f"SKU {line['sku']} is not in Zoho. Refresh the stall stock, then retry.", retry=False)
                     gross = line["price"] * line["quantity"]
                     entry = {"item_id": item_id, "quantity": line["quantity"], "rate": rupees(line["price"]),
-                             "location_id": self.config["location_id"]}
+                             "location_id": line.get("location") or self.config["location_id"]}
                     if gross != line["net"]:
                         entry["discount"] = str(rupees(gross - line["net"]))
                     lines.append(entry)
@@ -520,6 +610,10 @@ class ZohoSync:
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def stamp(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="milliseconds")
 
 
 
