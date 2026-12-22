@@ -29,6 +29,7 @@ STATIC = {
     "/register.js": "register.js", "/store.js": "store.js", "/scanner.js": "scanner.js",
     "/style.css": "style.css", "/sw.js": "sw.js",
     "/label.js": "label.js",
+    **{f"/fonts/poppins-{weight}.woff2": f"fonts/poppins-{weight}.woff2" for weight in (400, 500, 600)},
     **{f"/{path}": path for path in (
         "node_modules/tesseract.js/dist/tesseract.esm.min.js", "node_modules/tesseract.js/dist/worker.min.js",
         "node_modules/tesseract.js-core/tesseract-core-lstm.wasm.js", "node_modules/tesseract.js-core/tesseract-core-simd-lstm.wasm.js",
@@ -36,7 +37,7 @@ STATIC = {
         "node_modules/@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz")},
     "/node_modules/@zxing/library/umd/index.min.js": "node_modules/@zxing/library/umd/index.min.js",
 }
-MIME = {".js": "text/javascript", ".html": "text/html", ".css": "text/css", ".gz": "application/gzip"}
+MIME = {".js": "text/javascript", ".html": "text/html", ".css": "text/css", ".gz": "application/gzip", ".woff2": "font/woff2"}
 
 
 class ClientError(Exception):
@@ -537,7 +538,7 @@ class Handler(BaseHTTPRequestHandler):
             path = ROOT / STATIC[url.path]
             if not path.is_file():
                 raise ClientError(404, "File unavailable.")
-            self.send_bytes(200, path.read_bytes(), MIME[path.suffix] + ("" if path.suffix == ".gz" else "; charset=utf-8"))
+            self.send_bytes(200, path.read_bytes(), MIME[path.suffix] + ("" if path.suffix in (".gz", ".woff2") else "; charset=utf-8"))
             return
         token, user = self.session()
         role = user and user["role"]

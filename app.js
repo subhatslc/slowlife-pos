@@ -80,7 +80,7 @@ function setRole(next) {
   byId('sidebar').hidden = byId('menu').hidden = !role;
   if (byId('register').hidden) setMenu(false);
   byId('sign-out').hidden = !role;
-  byId('session-label').textContent = role === 'admin' ? 'Signed in as Admin' : role === 'cashier' ? 'Cashier: ' + user.name : '';
+  byId('session-label').textContent = role === 'admin' ? 'Admin' : role === 'cashier' ? user.name : '';
   updateTabs();
   cart.clear();
   cartSources.clear();
@@ -172,12 +172,22 @@ function button(label, action) {
 
 async function run(action) {
   byId('notice').textContent = '';
+  byId('notice').classList.remove('error');
   try {
     await action();
   } catch (error) {
     byId('notice').textContent = error.message;
+    byId('notice').classList.add('error');
   }
 }
+
+// The message floats over the page: confirmations leave by themselves, problems stay until the next action or a tap.
+let noticeTimer;
+new MutationObserver(() => {
+  clearTimeout(noticeTimer);
+  if (byId('notice').textContent && !byId('notice').classList.contains('error')) noticeTimer = setTimeout(() => { byId('notice').textContent = ''; }, 5000);
+}).observe(byId('notice'), { childList: true, attributes: true });
+byId('notice').addEventListener('click', () => { byId('notice').textContent = ''; });
 
 function addToCart(item) {
   const other = cartSources.get(item.sku);
@@ -254,6 +264,28 @@ function searchZoho() {
   }, 300);
 }
 
+// Coloured product types, worked out from the name; anything else simply has no type.
+const productTypes = [
+  [/essential oil/i, 'Essential oil', 'violet'], [/hair|shampoo/i, 'Hair care', 'brown'], [/infusion|\btea\b(?! tree)(?!.*wash)/i, 'Infusion', 'rose'],
+  [/bath/i, 'Bath', 'blue'], [/face|toner|lotion|body/i, 'Skin care', 'green'], [/\boil\b/i, 'Carrier oil', 'gold'],
+];
+
+function tileTop(item, note, low) {
+  const top = element('span', undefined, 'tile-top');
+  const type = productTypes.find(([pattern]) => pattern.test(item.name));
+  if (type) top.append(element('span', type[1], 'type ' + type[2]));
+  top.append(element('small', note, low ? 'low' : undefined));
+  return top;
+}
+
+function tileBottom(item) {
+  const bottom = element('span', undefined, 'tile-bottom');
+  bottom.append(element('span', money(item.price), 'price'));
+  const inCart = cart.get(item.sku);
+  if (inCart) bottom.append(element('span', inCart + ' in bill', 'in-bill'));
+  return bottom;
+}
+
 function zohoTile(item) {
   const source = zohoSource(item);
   const inCart = cart.get(item.sku) ?? 0;
@@ -265,8 +297,8 @@ function zohoTile(item) {
     ? item.locations.map(loc => loc.name + ' ' + loc.stock).join(' · ')
     : 'No stock at any location';
   const from = source.stall ? 'Sells from the stall' : source.location ? 'Sells from ' + source.location.name : 'Out of stock';
-  tile.append(element('strong', item.name), element('small', item.sku + ' · ' + money(item.price)),
-    element('small', stock, 'locations'), element('span', from, source.location ? 'elsewhere' : undefined));
+  tile.append(tileTop(item, available ? available + ' left' : 'Out of stock', available < 3), element('strong', item.name), element('small', item.sku),
+    element('small', stock, 'locations'), element('small', from, source.location ? 'elsewhere' : undefined), tileBottom(item));
   return tile;
 }
 
@@ -283,7 +315,7 @@ function renderCheckout() {
     const tile = button('', () => addToCart(item));
     tile.className = 'product';
     tile.disabled = item.stock <= (cart.get(item.sku) ?? 0);
-    tile.append(element('strong', item.name), element('small', item.sku + ' · ' + item.stock + ' in stock'), element('span', money(item.price)));
+    tile.append(tileTop(item, item.stock > 0 ? item.stock + ' left' : 'Out of stock', item.stock < 3), element('strong', item.name), element('small', item.sku), tileBottom(item));
     return tile;
   }));
   if (!products.length) byId('products').append(element('p', search ? 'No matching products.' : zohoMode ? noStallStock() : 'Add products under Stall stock to start.'));
@@ -296,8 +328,8 @@ function renderBill() {
   byId('cart').replaceChildren(...Array.from(cart, ([sku, quantity]) => {
     const item = cartSources.get(sku) ?? state.products.find(product => product.sku === sku);
     subtotal += item.price * quantity;
-    const row = element('div', undefined, 'row');
-    const controls = element('div', undefined, 'controls');
+    const row = element('div', undefined, 'cart-line');
+    const controls = element('div', undefined, 'stepper');
     const decrease = button('−', () => {
       if (quantity === 1) {
         cart.delete(sku);
@@ -306,16 +338,32 @@ function renderBill() {
       renderCheckout();
     });
     decrease.setAttribute('aria-label', 'Remove one ' + item.name);
-    controls.append(decrease, element('span', String(quantity)));
-    row.append(element('span', item.name + (item.locationName ? ' (from ' + item.locationName + ')' : '')), controls);
+    const increase = button('+', () => {
+      cart.set(sku, quantity + 1);
+      renderCheckout();
+    });
+    increase.setAttribute('aria-label', 'Add one ' + item.name);
+    increase.disabled = quantity >= item.stock;
+    controls.append(decrease, element('span', String(quantity)), increase);
+    const label = element('div');
+    label.append(element('strong', item.name), element('small', money(item.price) + ' each' + (item.locationName ? ' · from ' + item.locationName : '')));
+    row.append(label, controls, element('span', money(item.price * quantity), 'amount'));
     return row;
   }));
-  if (!cart.size) byId('cart').append(element('p', 'Your cart is empty.'));
+  if (!cart.size) byId('cart').append(element('p', 'No products yet. Tap a product or scan it to add it.', 'empty'));
   let discount;
   try { discount = paise(bill.elements.discount.value); } catch { discount = Infinity; }
+  byId('subtotal').textContent = money(subtotal);
   byId('total').textContent = discount <= subtotal ? money(subtotal - discount) : '—';
   bill.querySelector('[type=submit]').disabled = !cart.size || discount > subtotal;
+  const units = [...cart.values()].reduce((sum, quantity) => sum + quantity, 0);
+  byId('view-bill').hidden = !units;
+  byId('view-bill-count').textContent = units + (units === 1 ? ' item' : ' items');
+  byId('view-bill-total').textContent = byId('total').textContent;
 }
+// On phones the bill is below the products: a bar leads to it while it is out of sight.
+new IntersectionObserver(([entry]) => byId('view-bill').classList.toggle('away', entry.isIntersecting), { rootMargin: '0px 0px -80px' }).observe(bill);
+byId('view-bill').addEventListener('click', () => bill.scrollIntoView({ block: 'start' }));
 
 function noStallStock() {
   return zohoTransfers ? 'No stock at the stall yet. The admin can send stock under Move stock.'
@@ -332,10 +380,10 @@ function updateTabs() {
 function renderZohoStock() {
   byId('catalog-status').textContent = state.products.length + ' products at the stall location';
   byId('zoho-list').replaceChildren(...state.products.map(item => {
-    const row = element('article', undefined, 'row');
+    const row = element('article', undefined, 'stock-line');
     const label = element('div');
-    label.append(element('strong', item.name), element('small', ' ' + item.sku + ' · ' + item.stock + ' in stock · ' + money(item.price)));
-    row.append(label);
+    label.append(element('strong', item.name), element('small', item.sku));
+    row.append(label, element('span', money(item.price), 'amount'), element('span', item.stock + ' left', item.stock < 3 ? 'count low' : 'count'));
     if (role === 'admin') {
       const form = element('form', undefined, 'controls');
       const input = element('input');
@@ -409,7 +457,7 @@ async function loadZoho() {
     const row = element('article', undefined, 'row');
     const label = element('div');
     label.append(element('strong', 'Refund ' + money(refund.total) + (refund.invoice ? ' · invoice ' + refund.invoice : '')),
-      element('small', ' ' + refund.items.map(line => line.quantity + ' × ' + line.name).join(', ') + (refund.restock ? ' · return to stall stock' : ' · not restocked')));
+      element('small', refund.items.map(line => line.quantity + ' × ' + line.name).join(', ') + (refund.restock ? ' · return to stall stock' : ' · not restocked')));
     row.append(label, button('Entered in Zoho', async () => { await api('zoho', { action: 'refund-entered', refundId: refund.id }); await loadZoho(); }));
     return row;
   }));
@@ -421,7 +469,7 @@ function renderStock() {
   byId('manual-stock').hidden = zohoMode;
   if (zohoMode) return renderZohoStock();
   byId('stock-list').replaceChildren(...state.products.map(item => {
-    const row = element('article', undefined, 'row');
+    const row = element('article', undefined, 'stock-line');
     const form = element('form', undefined, 'controls');
     const quantity = element('input');
     quantity.type = 'number';
@@ -447,7 +495,9 @@ function renderStock() {
         byId('notice').textContent = 'Local stall stock updated.';
       });
     });
-    row.append(element('strong', item.name), element('small', item.sku + ' · ' + item.stock + ' units'), form);
+    const label = element('div');
+    label.append(element('strong', item.name), element('small', item.sku));
+    row.append(label, element('span', money(item.price), 'amount'), element('span', item.stock + ' left', item.stock < 3 ? 'count low' : 'count'), form);
     return row;
   }));
 }
@@ -510,9 +560,12 @@ function renderSales() {
     return card;
   }));
   byId('history').replaceChildren(...daily.map(entry => {
-    const row = element('article', undefined, 'row');
+    const row = element('article', undefined, 'sale-line');
     const zohoText = entry.type === 'Sale' ? zohoLabel(entry) : '';
-    row.append(element('strong', entry.type + ' · ' + money(entry.total)), element('small', entry.reference + ' · ' + entry.payment + ' · ' + entry.cashier.name + (entry.customer ? ' · ' + customerText(entry) : '') + (zohoText ? ' · ' + zohoText : '')));
+    const label = element('div');
+    const time = new Date(entry.time).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit' });
+    label.append(element('strong', entry.type + ' · ' + entry.payment + ' · ' + entry.cashier.name), element('small', time + (entry.customer ? ' · ' + customerText(entry) : '') + (zohoText ? ' · ' + zohoText : '')), element('small', entry.reference, 'reference'));
+    row.append(label, element('span', money(entry.total), entry.total < 0 ? 'amount low' : 'amount'));
     if (entry.type === 'Sale') row.append(button('Receipt', () => receipt(entry, true)));
     return row;
   }));
@@ -526,13 +579,19 @@ function customerText(sale) {
 function receipt(sale, allowReturn = false) {
   const panel = byId('receipt');
   panel.replaceChildren(element('h2', 'The Slow Life Co.'), element('p', 'Stall payment receipt · ' + date(sale.time)), element('small', receiptNumber(sale)));
-  for (const item of sale.items) {
-    panel.append(element('p', item.quantity + ' × ' + item.name + (item.locationName ? ' (from ' + item.locationName + ')' : '') + ' · ' + money(item.price * item.quantity)));
-  }
-  panel.append(element('p', 'Discount ' + money(sale.discount)), element('strong', 'Paid ' + money(sale.total) + ' by ' + sale.payment), element('p', 'Served by ' + cashierOf(sale).name));
+  const line = (label, amount, className = '') => {
+    const row = element('div', undefined, 'receipt-line ' + className);
+    row.append(element('span', label), element('span', money(amount)));
+    return row;
+  };
+  const lines = element('div', undefined, 'receipt-lines');
+  for (const item of sale.items) lines.append(line(item.quantity + ' × ' + item.name + (item.locationName ? ' (from ' + item.locationName + ')' : ''), item.price * item.quantity));
+  panel.append(lines);
+  if (sale.discount) panel.append(line('Discount', -sale.discount));
+  panel.append(line('Paid by ' + sale.payment, sale.total, 'paid'), element('p', 'Served by ' + cashierOf(sale).name));
   if (sale.customer) panel.append(element('p', 'Customer: ' + customerText(sale)));
-  if (sale.returns.length) panel.append(element('p', 'Refunded ' + money(sale.returns.reduce((sum, refund) => sum + refund.total, 0))));
-  panel.append(element('p', 'Payment receipt only. Tax invoice is issued separately if applicable.'));
+  if (sale.returns.length) panel.append(line('Refunded', sale.returns.reduce((sum, refund) => sum + refund.total, 0)));
+  panel.append(element('p', 'Payment receipt only. Tax invoice is issued separately if applicable.', 'fine'));
   if (allowReturn && role === 'admin' && sale.items.some(item => sale.returns.flatMap(refund => refund.items).filter(line => line.sku === item.sku).reduce((sum, line) => sum + line.quantity, 0) < item.quantity)) {
     const action = button('Record a return', () => startReturn(sale));
     action.className = 'no-print';
@@ -707,7 +766,8 @@ byId('scan-label').addEventListener('click', () => run(async () => {
   await scanLabel();
 }));
 bill.elements.discount.addEventListener('input', renderCheckout);
-bill.elements.payment.addEventListener('change', () => {
+bill.addEventListener('change', event => {
+  if (event.target.name !== 'payment') return;
   byId('confirm-payment').hidden = bill.elements.payment.value === 'Cash';
   bill.elements.confirmed.checked = false;
 });
@@ -742,10 +802,6 @@ bill.addEventListener('submit', event => {
       renderCheckout();
       receipt(sale);
       void syncRegister();
-    } catch (error) {
-      // The message is at the top of the page, out of sight of this button on a phone.
-      requestAnimationFrame(() => byId('notice').scrollIntoView({ block: 'center' }));
-      throw error;
     } finally {
       delete bill.dataset.saving;
     }
@@ -859,7 +915,7 @@ async function loadCashiers() {
   byId('cashier-list').replaceChildren(...cashierList.map(cashier => {
     const row = element('article', undefined, 'row');
     const label = element('div');
-    label.append(element('strong', cashier.name), element('small', cashier.active ? ' · Active' : ' · Turned off — cannot sign in'));
+    label.append(element('strong', cashier.name), element('small', cashier.active ? 'Active' : 'Turned off — cannot sign in'));
     const controls = element('div', undefined, 'controls');
     controls.append(
       button('Reset password', () => startCashierPassword(cashier)),
@@ -940,7 +996,7 @@ async function loadTransfers() {
     const names = new Map(transferOptions.items.map(item => [item.zoho, item.name]));
     label.append(
       element('strong', (transfer.direction === 'to-stall' ? where + ' → Stall' : 'Stall → ' + where) + ' · ' + units + ' units · ' + transfer.number),
-      element('small', ' ' + new Date(transfer.created).toLocaleString('en-IN') + ' · ' + transfer.lines.map(line => line.quantity + ' × ' + (names.get(line.itemId) ?? line.itemId)).join(', ')),
+      element('small', new Date(transfer.created).toLocaleString('en-IN') + ' · ' + transfer.lines.map(line => line.quantity + ' × ' + (names.get(line.itemId) ?? line.itemId)).join(', ')),
     );
     if (transfer.state !== 'done') label.append(element('p', 'Not finished: ' + (transfer.message ?? 'unknown problem') + ' Submit the same transfer again to finish it.'));
     row.append(label);
@@ -983,7 +1039,7 @@ function renderTransferForm() {
       renderTransferSummary();
     });
     const name = element('td');
-    name.append(element('strong', item.name), element('small', ' ' + item.sku));
+    name.append(element('strong', item.name), element('small', item.sku));
     const cell = element('td');
     cell.append(input);
     row.append(name, element('td', String(item.locations[other] ?? 0)), element('td', String(item.stock)), cell);
@@ -1061,7 +1117,10 @@ byId('transfer-form').addEventListener('submit', event => {
   });
 });
 
-const network = () => { byId('network').textContent = navigator.onLine ? 'Online' : 'Offline'; };
+const network = () => {
+  byId('network').textContent = navigator.onLine ? 'Online' : 'Offline';
+  byId('network').className = navigator.onLine ? '' : 'offline';
+};
 window.addEventListener('online', () => {
   network();
   void syncRegister();
