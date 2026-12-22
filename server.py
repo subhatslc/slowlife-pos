@@ -81,6 +81,11 @@ def normalized_sale(body):
         if line.get("zoho"):
             require(isinstance(line["zoho"], str) and line["zoho"].isdigit() and len(line["zoho"]) <= 30)
             entry["zoho"] = line["zoho"]
+        if line.get("location"):
+            # Sold from a Zoho location other than the stall (for example Head Office stock).
+            require(isinstance(line["location"], str) and line["location"].isdigit() and len(line["location"]) <= 30)
+            require(entry.get("zoho"), "A product sold from another location must come from Zoho.")
+            entry["location"] = line["location"]
         items.append(entry)
     subtotal = sum(line["price"] * line["quantity"] for line in items)
     require(subtotal <= 9_007_199_254_740_991 and integer(body["discount"], subtotal))
@@ -554,6 +559,12 @@ class Handler(BaseHTTPRequestHandler):
             if not self.server.zoho:
                 return self.reply({"source": "manual"})
             return self.reply({"source": "zoho", "products": self.server.zoho.catalog()})
+        if action == ("GET", "/api/zoho/search"):
+            if not self.server.zoho:
+                raise ClientError(400, "Zoho is not connected.")
+            query = parse_qs(url.query).get("q", [""])[0]
+            require(len(query) <= 200)
+            return self.reply(self.server.zoho.search(query))
         if action == ("GET", "/api/zoho"):
             return self.reply(self.zoho_report())
         if action == ("POST", "/api/zoho"):

@@ -16,6 +16,10 @@ const cashierOf = sale => ({
 });
 const bill = byId('bill');
 const cart = new Map();
+// Products in the bill that are sold from a Zoho location other than the stall, by SKU.
+const cartSources = new Map();
+let zohoSearch = { query: '', items: null, error: '' };
+let zohoSearchTimer;
 let state;
 let returnSaleId;
 let refundId;
@@ -74,6 +78,7 @@ function setRole(next) {
   byId('session-label').textContent = role === 'admin' ? 'Signed in as Admin' : role === 'cashier' ? 'Cashier: ' + user.name : '';
   updateTabs();
   cart.clear();
+  cartSources.clear();
   bill.reset();
   byId('confirm-payment').hidden = true;
   selectView('checkout');
@@ -168,6 +173,8 @@ async function run(action) {
 }
 
 function addToCart(item) {
+  const other = cartSources.get(item.sku);
+  if (other) throw new Error(item.name + ' is already in the bill from ' + other.locationName + '.');
   const next = (cart.get(item.sku) ?? 0) + 1;
   if (next > item.stock) throw new Error('No more stall stock is available for ' + item.name + '.');
   cart.set(item.sku, next);
@@ -185,8 +192,85 @@ function addScannedBarcode(barcode) {
   });
 }
 
+function addFromLocation(item, location) {
+  const fromStall = cart.has(item.sku) && !cartSources.has(item.sku);
+  if (fromStall) throw new Error(item.name + ' is already in the bill from the stall.');
+  const next = (cart.get(item.sku) ?? 0) + 1;
+  if (next > location.stock) throw new Error('No more stock of ' + item.name + ' at ' + location.name + '.');
+  cartSources.set(item.sku, { sku: item.sku, name: item.name, price: item.price, zoho: item.zoho, barcode: item.barcode,
+    stock: location.stock, location: location.id, locationName: location.name });
+  cart.set(item.sku, next);
+  renderCheckout();
+  return next;
+}
+
+// Where a Zoho search result sells from: the stall if it has it, otherwise the location with the most stock.
+function zohoSource(item) {
+  const stall = state.products.find(product => product.sku === item.sku);
+  const inBill = cartSources.get(item.sku);
+  if (inBill) return { location: item.locations.find(loc => loc.id === inBill.location) ?? { id: inBill.location, name: inBill.locationName, stock: inBill.stock } };
+  if (stall && (stall.stock > 0 || cart.has(item.sku))) return { stall };
+  const best = item.locations.filter(loc => !loc.stall && loc.stock > 0).sort((a, b) => b.stock - a.stock)[0];
+  return best ? { location: best } : {};
+}
+
+function addZohoResult(item) {
+  const source = zohoSource(item);
+  if (source.stall) return addToCart(source.stall);
+  if (source.location) return addFromLocation(item, source.location);
+  throw new Error('No stock of ' + item.name + ' at any location.');
+}
+
+function searchZoho() {
+  clearTimeout(zohoSearchTimer);
+  const query = byId('search').value.trim();
+  if (!zohoMode || query.length < 2) {
+    zohoSearch = { query: '', items: null, error: '' };
+    return;
+  }
+  if (query === zohoSearch.query && zohoSearch.items) return;
+  zohoSearch = { query, items: null, error: navigator.onLine ? '' : 'Zoho search needs internet. Showing stall stock only.' };
+  if (!navigator.onLine) return;
+  zohoSearchTimer = setTimeout(async function load(again = true) {
+    try {
+      const result = await api('zoho/search?' + new URLSearchParams({ q: query }));
+      if (byId('search').value.trim() !== query) return;
+      zohoSearch = { query, items: result.items, error: '' };
+      renderCheckout();
+      // Some stock figures were older than ten minutes and are being re-read: show the fresh numbers.
+      if (result.refreshing && again) zohoSearchTimer = setTimeout(() => load(false), 4000);
+    } catch (error) {
+      if (byId('search').value.trim() !== query) return;
+      zohoSearch = { query, items: null, error: 'Could not search Zoho: ' + error.message + ' Showing stall stock only.' };
+      renderCheckout();
+    }
+  }, 300);
+}
+
+function zohoTile(item) {
+  const source = zohoSource(item);
+  const inCart = cart.get(item.sku) ?? 0;
+  const tile = button('', () => addZohoResult(item));
+  tile.className = 'product zoho-product';
+  const available = source.stall ? source.stall.stock : source.location?.stock ?? 0;
+  tile.disabled = available <= inCart;
+  const stock = item.locations.length
+    ? item.locations.map(loc => loc.name + ' ' + loc.stock).join(' · ')
+    : 'No stock at any location';
+  const from = source.stall ? 'Sells from the stall' : source.location ? 'Sells from ' + source.location.name : 'Out of stock';
+  tile.append(element('strong', item.name), element('small', item.sku + ' · ' + money(item.price)),
+    element('small', stock, 'locations'), element('span', from, source.location ? 'elsewhere' : undefined));
+  return tile;
+}
+
 function renderCheckout() {
   const search = byId('search').value.trim().toLowerCase();
+  if (zohoSearch.items && search.length >= 2 && zohoSearch.query.toLowerCase() === search) {
+    byId('products').replaceChildren(...zohoSearch.items.map(zohoTile));
+    if (!zohoSearch.items.length) byId('products').append(element('p', 'No product in Zoho matches “' + zohoSearch.query + '”.'));
+    renderBill();
+    return;
+  }
   const products = state.products.filter(item => [item.name, item.sku, item.barcode].some(value => value.toLowerCase().includes(search)));
   byId('products').replaceChildren(...products.map(item => {
     const tile = button('', () => addToCart(item));
@@ -196,20 +280,27 @@ function renderCheckout() {
     return tile;
   }));
   if (!products.length) byId('products').append(element('p', search ? 'No matching products.' : zohoMode ? 'No stock at the stall yet. The admin can send stock under Move stock.' : 'Add products under Stall stock to start.'));
+  if (zohoMode && search.length >= 2) byId('products').prepend(element('p', zohoSearch.error || 'Searching Zoho…', 'search-status'));
+  renderBill();
+}
+
+function renderBill() {
   let subtotal = 0;
   byId('cart').replaceChildren(...Array.from(cart, ([sku, quantity]) => {
-    const item = state.products.find(product => product.sku === sku);
+    const item = cartSources.get(sku) ?? state.products.find(product => product.sku === sku);
     subtotal += item.price * quantity;
     const row = element('div', undefined, 'row');
     const controls = element('div', undefined, 'controls');
     const decrease = button('−', () => {
-      if (quantity === 1) cart.delete(sku);
-      else cart.set(sku, quantity - 1);
+      if (quantity === 1) {
+        cart.delete(sku);
+        cartSources.delete(sku);
+      } else cart.set(sku, quantity - 1);
       renderCheckout();
     });
     decrease.setAttribute('aria-label', 'Remove one ' + item.name);
     controls.append(decrease, element('span', String(quantity)));
-    row.append(element('span', item.name), controls);
+    row.append(element('span', item.name + (item.locationName ? ' (from ' + item.locationName + ')' : '')), controls);
     return row;
   }));
   if (!cart.size) byId('cart').append(element('p', 'Your cart is empty.'));
@@ -416,7 +507,7 @@ function receipt(sale, allowReturn = false) {
   const panel = byId('receipt');
   panel.replaceChildren(element('h2', 'The Slow Life Co.'), element('p', 'Stall payment receipt · ' + date(sale.time)), element('small', receiptNumber(sale)));
   for (const item of sale.items) {
-    panel.append(element('p', item.quantity + ' × ' + item.name + ' · ' + money(item.price * item.quantity)));
+    panel.append(element('p', item.quantity + ' × ' + item.name + (item.locationName ? ' (from ' + item.locationName + ')' : '') + ' · ' + money(item.price * item.quantity)));
   }
   panel.append(element('p', 'Discount ' + money(sale.discount)), element('strong', 'Paid ' + money(sale.total) + ' by ' + sale.payment), element('p', 'Served by ' + cashierOf(sale).name));
   if (sale.returns.length) panel.append(element('p', 'Refunded ' + money(sale.returns.reduce((sum, refund) => sum + refund.total, 0))));
@@ -531,10 +622,17 @@ byId('sign-out').addEventListener('click', () => run(async () => {
   await api('logout', {});
   setRole(null);
 }));
-byId('search').addEventListener('input', renderCheckout);
+byId('search').addEventListener('input', () => {
+  searchZoho();
+  renderCheckout();
+});
 byId('search').addEventListener('keydown', event => {
   if (event.key !== 'Enter' || event.isComposing || event.repeat) return;
-  if (productForBarcode(state.products, event.currentTarget.value)) addScannedBarcode(event.currentTarget.value);
+  const typed = event.currentTarget.value.trim();
+  if (productForBarcode(state.products, typed)) return addScannedBarcode(typed);
+  // A barcode or SKU typed in full that is not at the stall: add it from Zoho if it is in the results.
+  const match = zohoSearch.items?.find(item => [item.barcode, item.sku].some(code => code && code.toLowerCase() === typed.toLowerCase()));
+  if (match) run(async () => { addZohoResult(match); byId('notice').textContent = match.name + ' added.'; });
 });
 byId('scan-barcode').addEventListener('click', createScanner(byId('scanner-dialog'), addScannedBarcode));
 bill.elements.discount.addEventListener('input', renderCheckout);
@@ -556,10 +654,15 @@ bill.addEventListener('submit', event => {
       let sale;
       await update(data => {
         data.pending ??= [];
-        addSale({ products: data.products, sales: data.pending }, cart, discount, payment, confirmed, key);
+        // Products from other locations are copies, so a failed save leaves nothing half-deducted.
+        const elsewhere = Array.from(cartSources.values(), product => ({ ...product }));
+        addSale({ products: [...data.products, ...elsewhere], sales: data.pending }, cart, discount, payment, confirmed, key);
         sale = data.pending[0];
       });
       cart.clear();
+      cartSources.clear();
+      byId('search').value = '';
+      searchZoho();
       bill.reset();
       byId('confirm-payment').hidden = true;
       renderCheckout();

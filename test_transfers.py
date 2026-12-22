@@ -18,7 +18,9 @@ from test_zoho import MAIN, STALL, FakeZoho
 PEPPERMINT, LAVENDER, WAREHOUSE_ONLY = "11", "12", "13"
 
 
-class TransferTest(unittest.TestCase):
+class ZohoServerTest(unittest.TestCase):
+    """The real POS server connected to the fake Zoho, with an admin and a cashier signed in."""
+
     def setUp(self):
         self.fake = FakeZoho()
         threading.Thread(target=self.fake.serve_forever, daemon=True).start()
@@ -89,6 +91,9 @@ class TransferTest(unittest.TestCase):
         })
         self.assertEqual(status, 200)
 
+
+
+class TransferTest(ZohoServerTest):
     # ---- access --------------------------------------------------------------------------
 
     def test_only_admins_can_see_or_move_stock(self):

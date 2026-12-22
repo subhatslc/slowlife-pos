@@ -41,3 +41,29 @@ test('barcode matching preserves leading zeroes and supports UPC-A decoder norma
   assert.equal(productForBarcode([tea], '36000291452'), undefined);
   assert.equal(productForBarcode([{ barcode: '' }], ''), undefined);
 });
+
+test('a product sold from another Zoho location carries that location and never touches stall stock', () => {
+  const stall = { sku: 'tea', name: 'Tea', price: 500, stock: 2, zoho: '11' };
+  const elsewhere = { sku: 'oil', name: 'Oil', price: 1000, stock: 7, zoho: '12', location: '901', locationName: 'Head Office' };
+  const products = [stall];
+  const state = { products: [...products, { ...elsewhere }], sales: [] };
+  addSale(state, new Map([['tea', 1], ['oil', 3]]), 0, 'Cash', false, identity('mixed'));
+  const [sale] = state.sales;
+  assert.deepEqual(sale.items.map(item => [item.sku, item.location ?? null, item.locationName ?? null]),
+    [['tea', null, null], ['oil', '901', 'Head Office']]);
+  assert.equal(stall.stock, 1);
+  assert.equal(elsewhere.stock, 7); // the caller passes a copy, so its own record is untouched
+  // Asking for more than that location has is refused.
+  const again = { products: [{ ...elsewhere }], sales: [] };
+  assert.throws(() => addSale(again, new Map([['oil', 8]]), 0, 'Cash', false, identity('too-many')), /stock/);
+});
+
+test('restocking a refund of goods from another location leaves stall stock alone', () => {
+  const tea = { sku: 'tea', name: 'Tea', price: 500, stock: 2, zoho: '11' };
+  const state = { products: [tea, { sku: 'oil', name: 'Oil', price: 1000, stock: 5, zoho: '12', location: '901', locationName: 'Head Office' }], sales: [] };
+  addSale(state, new Map([['tea', 1], ['oil', 2]]), 0, 'Cash', false, identity('sale'));
+  state.products = [tea]; // the device only keeps stall stock
+  addReturn(state, 'sale', new Map([['tea', 1], ['oil', 2]]), true, identity('refund'));
+  assert.equal(tea.stock, 2);
+  assert.equal(state.sales[0].returns[0].total, 2500);
+});

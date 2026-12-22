@@ -163,7 +163,9 @@ class FakeHandler(BaseHTTPRequestHandler):
         if url.path.startswith("/inventory/v1/items/") and parts[-1] not in server.items:
             return self.reply({"code": 2006, "message": "Item does not exist."}, 404)
         if url.path == "/inventory/v1/items":
-            items = [{k: v for k, v in item.items() if k != "stock"} for item in server.items.values()]
+            text = query.get("search_text", "").lower()
+            items = [{k: v for k, v in item.items() if k != "stock"} for item in server.items.values()
+                     if text in (item["name"] + " " + item["sku"]).lower()]
             return self.reply({"code": 0, "items": items, "page_context": {"has_more_page": False}})
         if url.path.startswith("/inventory/v1/items/"):
             item = server.items[parts[-1]]

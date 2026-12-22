@@ -13,7 +13,10 @@ export function addSale(state, cart, discount, payment, confirmed, identity) {
     if (!Number.isSafeInteger(quantity) || quantity < 1 || !product || product.stock < quantity) {
       throw new Error('Available stock has changed. Review the cart.');
     }
-    return { sku, quantity, price: product.price, name: product.name, zoho: product.zoho };
+    const line = { sku, quantity, price: product.price, name: product.name, zoho: product.zoho };
+    // A product sold from another Zoho location (not the stall) carries that location to the invoice.
+    if (product.location) Object.assign(line, { location: product.location, locationName: product.locationName });
+    return line;
   });
   const subtotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
   if (discount > subtotal) throw new Error('Discount cannot exceed the subtotal.');
@@ -45,7 +48,14 @@ export function addReturn(state, saleId, quantities, restock, identity) {
     return [{ sku: item.sku, name: item.name, quantity, amount }];
   });
   if (!items.length) throw new Error('Enter at least one return quantity.');
-  if (restock) for (const item of items) state.products.find(product => product.sku === item.sku).stock += item.quantity;
+  if (restock) {
+    for (const item of items) {
+      // Only stall stock is kept on the device; goods sold from another location go back there in Zoho.
+      const line = sale.items.find(entry => entry.sku === item.sku);
+      const product = state.products.find(entry => entry.sku === item.sku);
+      if (product && !line.location) product.stock += item.quantity;
+    }
+  }
   sale.returns.push({ ...identity, items, restock, total: items.reduce((sum, item) => sum + item.amount, 0), sync: 'local' });
 }
 
