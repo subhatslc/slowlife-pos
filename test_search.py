@@ -47,7 +47,7 @@ class SearchTest(ZohoServerTest):
         self.assertEqual(self.names(""), [])
 
     def test_exact_sku_comes_first(self):
-        self.fake.items["14"] = {"item_id": "14", "name": "Lavender Gift Box", "sku": "LAV10-BOX", "rate": 900,
+        self.fake.items["14"] = {"item_id": "14", "name": "TSLC Lavender Gift Box", "sku": "LAV10-BOX", "rate": 900,
                                  "tax_percentage": 18, "product_type": "goods", "stock": {MAIN: 3}}
         self.sync.refresh_catalog(full=True)
         self.assertEqual(self.names("lav10")[0], "Lavender Oil 10ml")
@@ -85,11 +85,11 @@ class SearchTest(ZohoServerTest):
     # ---- keeping results fresh -----------------------------------------------------------
 
     def test_products_added_to_zoho_later_are_found(self):
-        self.fake.items["15"] = {"item_id": "15", "name": "Rosemary Oil 15ml", "sku": "ROS15", "rate": 450,
+        self.fake.items["15"] = {"item_id": "15", "name": "TSLC Rosemary Oil 15ml", "sku": "ROS15", "rate": 450,
                                  "tax_percentage": 18, "product_type": "goods", "stock": {MAIN: 20}}
         self.assertEqual(self.names("rosemary"), ["Rosemary Oil 15ml"])
         # Products without a SKU are never offered: sales are matched by SKU.
-        self.fake.items["16"] = {"item_id": "16", "name": "Basil Oil", "sku": "", "rate": 300,
+        self.fake.items["16"] = {"item_id": "16", "name": "TSLC Basil Oil", "sku": "", "rate": 300,
                                  "tax_percentage": 18, "product_type": "goods", "stock": {MAIN: 5}}
         self.assertEqual(self.names("basil"), [])
 

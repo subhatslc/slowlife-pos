@@ -64,7 +64,7 @@ Deployment on Hostinger and live Zoho syncing require additional setup. Use
 sample data and keep the ledger file and passwords private.
 
 Run the billing and scanner checks with `npm test`, and the server and Zoho
-checks with `py -m unittest test_server test_zoho test_transfers test_search` on Windows.
+checks with `py -m unittest test_server test_zoho test_transfers test_search test_prefix` on Windows.
 
 ## Connect Zoho Inventory (optional)
 
@@ -85,6 +85,13 @@ on each device. When Zoho is connected:
 - Refunds are **not** sent to Zoho automatically. They are listed under
   **Zoho sync → Refunds to enter in Zoho**: create the sales return and credit
   note in Zoho, then click **Entered in Zoho**.
+- **Only TSLC products.** The POS uses only Zoho items whose name starts with
+  `TSLC` (for example `TSLC Peppermint Oil 10ml`, `TSLC - Lavender`), and shows
+  them without the prefix (`Peppermint Oil 10ml`) at checkout, in the bill, on
+  receipts and in stock lists. Other items are never fetched, sold or moved.
+  Renaming an item in Zoho adds it to or removes it from the POS at the next
+  stock read. The full name stays in Zoho and on Zoho invoices. To change the
+  prefix, set `item_name_prefix` in `zoho.json` (`""` uses every item).
 - **Searching at checkout** (two or more letters) looks up every Zoho product
   by name, SKU or barcode and shows its stock at each location, for example
   `Stall 5 · Head Office 40`. Tapping a result adds it to the bill. It sells
