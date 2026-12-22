@@ -22,12 +22,19 @@ class FakeZoho(ThreadingHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), FakeHandler)
         self.items = {
-            "11": {"item_id": "11", "name": "Peppermint Oil 10ml", "sku": "PEP10", "rate": 350, "tax_percentage": 18,
+            "11": {"item_id": "11", "name": "TSLC Peppermint Oil 10ml", "sku": "PEP10", "rate": 350, "tax_percentage": 18,
                    "ean": "8901234567890", "product_type": "goods", "stock": {STALL: 12, MAIN: 100}},
-            "12": {"item_id": "12", "name": "Lavender Oil 10ml", "sku": "LAV10", "rate": 400, "tax_percentage": 18,
+            "12": {"item_id": "12", "name": "TSLC - Lavender Oil 10ml", "sku": "LAV10", "rate": 400, "tax_percentage": 18,
                    "product_type": "goods", "stock": {STALL: 5, MAIN: 40}},
-            "13": {"item_id": "13", "name": "Warehouse-only Oil", "sku": "WH1", "rate": 300, "tax_percentage": 18,
+            "13": {"item_id": "13", "name": "tslc: Warehouse-only Oil", "sku": "WH1", "rate": 300, "tax_percentage": 18,
                    "product_type": "goods", "stock": {MAIN: 9}},
+            # Not TSLC products: the POS must never show, sell or move these.
+            "21": {"item_id": "21", "name": "Coconut Oil 100ml", "sku": "COCO100", "rate": 200, "tax_percentage": 5,
+                   "ean": "8900000000021", "product_type": "goods", "stock": {STALL: 30, MAIN: 80}},
+            "22": {"item_id": "22", "name": "TSLCX Peppermint Lookalike", "sku": "TSLCX1", "rate": 100, "tax_percentage": 18,
+                   "product_type": "goods", "stock": {STALL: 4, MAIN: 4}},
+            "23": {"item_id": "23", "name": "Gift wrap by TSLC", "sku": "WRAP", "rate": 50, "tax_percentage": 18,
+                   "product_type": "goods", "stock": {STALL: 10}},
         }
         self.invoices, self.payments, self.calls = {}, [], []
         self.fail_next_payment = False

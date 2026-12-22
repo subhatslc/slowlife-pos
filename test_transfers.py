@@ -207,7 +207,7 @@ class TransferTest(ZohoServerTest):
         self.assertEqual((order["from_location_id"], order["to_location_id"], order["status"]), (MAIN, STALL, "transferred"))
         self.assertEqual(order["transfer_order_number"], data["number"])
         self.assertEqual([(l["item_id"], l["name"], l["quantity_transfer"]) for l in order["line_items"]],
-                         [(PEPPERMINT, "Peppermint Oil 10ml", 10), (WAREHOUSE_ONLY, "Warehouse-only Oil", 4)])
+                         [(PEPPERMINT, "TSLC Peppermint Oil 10ml", 10), (WAREHOUSE_ONLY, "tslc: Warehouse-only Oil", 4)])
         self.assertEqual((self.stock(PEPPERMINT, MAIN), self.stock(PEPPERMINT, STALL)), (90, 22))
         # The stall sees the new stock straight away, including an item it did not have before.
         self.assertEqual(self.stall_catalog(), {PEPPERMINT: 22, LAVENDER: 5, WAREHOUSE_ONLY: 4})

@@ -5,6 +5,7 @@ stall sale into a paid Zoho invoice for that location. Every step is safe to rep
 before creating an invoice the POS looks for one with the same receipt reference.
 """
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -44,7 +45,26 @@ def load_config(path):
     config.setdefault("payment_modes", DEFAULT_PAYMENT_MODES)
     config.setdefault("payment_accounts", {})
     config.setdefault("stock_refresh_minutes", 30)
+    # Only Zoho items whose name starts with this are used by the POS ("" = every item).
+    config.setdefault("item_name_prefix", "TSLC")
     return config
+
+
+def prefix_pattern(prefix):
+    # "TSLC Peppermint", "TSLC - Peppermint", "tslc: Peppermint" match; "TSLCX Oil" does not.
+    return re.compile(r"^\s*" + re.escape(prefix) + r"(?![A-Za-z0-9])[\s\-:_|.,/]*", re.IGNORECASE)
+
+
+def is_pos_item(name, prefix):
+    return not prefix or bool(prefix_pattern(prefix).match(name or ""))
+
+
+def display_name(name, prefix):
+    """The name shown in the POS: the Zoho name without the prefix."""
+    if not prefix:
+        return name
+    short = prefix_pattern(prefix).sub("", name, count=1).strip()
+    return short or name
 
 
 class ZohoClient:
@@ -155,8 +175,14 @@ class ZohoSync:
                     lines TEXT NOT NULL, state TEXT NOT NULL, transfer_order_id TEXT, message TEXT, created TEXT NOT NULL
                 );
             """)
-            if "locations" not in [row[1] for row in db.execute("PRAGMA table_info(zoho_items)")]:
+            columns = [row[1] for row in db.execute("PRAGMA table_info(zoho_items)")]
+            if "locations" not in columns:
                 db.execute("ALTER TABLE zoho_items ADD COLUMN locations TEXT NOT NULL DEFAULT '{}'")
+            if "zoho_name" not in columns:
+                # Older copies were saved without the full Zoho name, so the name filter cannot be checked:
+                # start again and read Zoho afresh (barcodes set in the POS are kept).
+                db.execute("ALTER TABLE zoho_items ADD COLUMN zoho_name TEXT NOT NULL DEFAULT ''")
+                db.execute("DELETE FROM zoho_items")
             # Only sales made after Zoho was connected go to Zoho; older ones were never in its stock.
             db.execute("INSERT OR IGNORE INTO meta VALUES ('zoho_since', ?)", (now(),))
 
@@ -168,8 +194,11 @@ class ZohoSync:
         try:
             location = self.config["location_id"]
             if full:
-                listed = [item for item in self.client.pages("/items", "items", {"filter_by": "Status.Active"})
-                          if item.get("product_type", "goods") == "goods" and item.get("sku")]
+                prefix = self.config["item_name_prefix"]
+                params = {"filter_by": "Status.Active", **({"name_startswith": prefix} if prefix else {})}
+                listed = [item for item in self.client.pages("/items", "items", params)
+                          if item.get("product_type", "goods") == "goods" and item.get("sku")
+                          and is_pos_item(item.get("name"), prefix)]
                 ids = [item["item_id"] for item in listed]
             else:
                 with self.ledger.connect() as db:
@@ -178,7 +207,6 @@ class ZohoSync:
                 if self.stop.is_set():
                     return
                 item = self.client.call("GET", f"/items/{item_id}")["item"]
-                stock = next((loc for loc in item.get("locations", []) if str(loc.get("location_id")) == str(location)), None)
                 self.save_item(item)
             if full:
                 with self.ledger.connect() as db:
@@ -190,7 +218,14 @@ class ZohoSync:
             self.status["refreshing"] = False
 
     def save_item(self, item):
-        """Store an item from GET /items/{id}, with its stock at every location."""
+        """Store an item from GET /items/{id}, with its stock at every location.
+
+        Items outside the POS (name without the prefix, or no SKU) are removed instead; returns whether kept.
+        """
+        if not is_pos_item(item.get("name"), self.config["item_name_prefix"]) or not item.get("sku"):
+            with self.ledger.connect() as db:
+                db.execute("DELETE FROM zoho_items WHERE item_id=?", (str(item["item_id"]),))
+            return False
         locations = {str(loc.get("location_id")): int(float(loc.get("location_stock_on_hand") or 0))
                      for loc in item.get("locations", [])}
         quantity = locations.get(str(self.config["location_id"]), 0)
@@ -200,13 +235,14 @@ class ZohoSync:
         barcode = str(item.get("ean") or item.get("upc") or item.get("isbn") or "").strip()
         with self.ledger.connect() as db:
             db.execute("""
-                INSERT INTO zoho_items (item_id, name, sku, price, stock, barcode, checked, active, locations)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO zoho_items (item_id, name, sku, price, stock, barcode, checked, active, locations, zoho_name)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(item_id) DO UPDATE SET name=excluded.name, sku=excluded.sku, price=excluded.price,
                     stock=excluded.stock, barcode=excluded.barcode, checked=excluded.checked, active=excluded.active,
-                    locations=excluded.locations
-            """, (str(item["item_id"]), item["name"][:120], (item.get("sku") or "")[:80], price, quantity, barcode, now(),
-                  int(quantity > 0), json.dumps(locations)))
+                    locations=excluded.locations, zoho_name=excluded.zoho_name
+            """, (str(item["item_id"]), display_name(item["name"], self.config["item_name_prefix"])[:120],
+                  item["sku"][:80], price, quantity, barcode, now(), int(quantity > 0), json.dumps(locations), item["name"][:200]))
+        return True
 
     def uncounted(self):
         """Stall-POS sales Zoho has not counted yet, by (item id or SKU, location) -> [(posted, quantity)]."""
@@ -239,15 +275,17 @@ class ZohoSync:
         stall = str(self.config["location_id"])
         with self.ledger.connect() as db:
             items = db.execute(f"""
-                SELECT z.item_id, z.name, z.sku, z.price, z.stock, COALESCE(NULLIF(b.barcode, ''), z.barcode), z.checked, z.locations
+                SELECT z.item_id, z.name, z.sku, z.price, z.stock, COALESCE(NULLIF(b.barcode, ''), z.barcode), z.checked, z.locations,
+                       z.zoho_name
                 FROM zoho_items z LEFT JOIN barcodes b ON b.item_id = z.item_id {"" if everything else "WHERE z.active=1"} ORDER BY z.name
             """).fetchall()
         uncounted = self.uncounted()
         products = []
-        for item_id, name, sku, price, stock, barcode, checked, locations in items:
+        for item_id, name, sku, price, stock, barcode, checked, locations, zoho_name in items:
             product = {"sku": sku, "name": name, "price": price, "zoho": item_id, "barcode": barcode,
                        "stock": self.remaining(stock, item_id, sku, stall, checked, uncounted)}
             if everything:
+                product["zohoName"] = zoho_name
                 product["locations"] = {loc: self.remaining(qty, item_id, sku, loc, checked, uncounted)
                                         for loc, qty in json.loads(locations).items()}
             products.append(product)
@@ -298,7 +336,7 @@ class ZohoSync:
         words = text.lower().split()
         found = []
         for product in self.catalog(everything=True):
-            haystack = " ".join((product["name"], product["sku"], product["barcode"])).lower()
+            haystack = " ".join((product["zohoName"], product["name"], product["sku"], product["barcode"])).lower()
             if all(word in haystack for word in words):
                 found.append(product)
         exact = [p for p in found if text.lower() in (p["sku"].lower(), p["barcode"].lower())]
@@ -311,7 +349,9 @@ class ZohoSync:
     def search_zoho(self, text):
         try:
             listed = self.client.call("GET", "/items", {"search_text": text, "filter_by": "Status.Active", "per_page": 10}).get("items", [])
-            for item in [i for i in listed if i.get("product_type", "goods") == "goods" and i.get("sku")][:5]:
+            prefix = self.config["item_name_prefix"]
+            for item in [i for i in listed if i.get("product_type", "goods") == "goods" and i.get("sku")
+                         and is_pos_item(i.get("name"), prefix)][:5]:
                 self.save_item(self.client.call("GET", f"/items/{item['item_id']}")["item"])
         except ZohoError:
             pass  # offline or rate-limited: the saved copy is the best answer for now
@@ -378,12 +418,14 @@ class ZohoSync:
                         if error.retry:
                             raise
                         raise ZohoError(f"Item {line['itemId']} was not found in Zoho.", retry=False) from None
-                    self.save_item(item)
+                    if not self.save_item(item):
+                        raise ZohoError(f"{item['name']} is not a {self.config['item_name_prefix']} product, so the POS does not move it.", retry=False)
                     names[line["itemId"]] = item["name"]
                     available = self.available(line["itemId"], source)
                     if line["quantity"] > available:
                         where = "at the stall" if source == stall else "at that location"
-                        raise ZohoError(f"Only {available} of {item['name']} {where}; you asked to move {line['quantity']}.", retry=False)
+                        short = display_name(item["name"], self.config["item_name_prefix"])
+                        raise ZohoError(f"Only {available} of {short} {where}; you asked to move {line['quantity']}.", retry=False)
                 with self.ledger.connect() as db:
                     db.execute("""
                         INSERT INTO zoho_transfers (id, number, direction, other_location, lines, state, created)
@@ -401,7 +443,7 @@ class ZohoSync:
                 order = self.find_transfer(number)
                 if not order:
                     with self.ledger.connect() as db:
-                        known = dict(db.execute("SELECT item_id, name FROM zoho_items").fetchall())
+                        known = dict(db.execute("SELECT item_id, zoho_name FROM zoho_items").fetchall())
                     from_location, to_location = (other_location, stall) if direction == "to-stall" else (stall, other_location)
                     order = self.client.call("POST", "/transferorders", {"ignore_auto_number_generation": "true"}, {
                         "transfer_order_number": number, "date": datetime.now(INDIA).date().isoformat(),
