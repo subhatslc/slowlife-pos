@@ -170,6 +170,13 @@ Test the connection with a few sales in a Zoho test organisation or with
 low-value items, and compare the invoices with the receipts, before using it at
 a real event.
 
+## Customer details (optional)
+
+Open **Customer details** in the bill to add a name, phone number or email. They
+appear on the receipt, in the admin's sales list and CSV export, and in the notes
+of the Zoho invoice. The invoice stays under the walk-in customer, and nothing is
+sent to the customer.
+
 ## Scan a barcode at checkout
 
 1. Save the barcode printed on the product under **Stall stock**. Include any leading zeros.

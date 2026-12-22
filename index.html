@@ -51,6 +51,14 @@
       <div class="total"><strong>Total</strong><output id="total"></output></div>
       <label>Payment<select name="payment"><option>Cash</option><option>UPI</option><option>Card</option></select></label>
       <label id="confirm-payment" hidden class="check"><input name="confirmed" type="checkbox"> I confirmed the payment</label>
+      <details id="customer-details">
+        <summary>Customer details (optional)</summary>
+        <div class="fields">
+          <label>Name<input name="customerName" maxlength="80" autocomplete="off"></label>
+          <label>Phone number<input name="customerPhone" type="tel" maxlength="25" autocomplete="off"></label>
+          <label>Email<input name="customerEmail" inputmode="email" autocapitalize="none" spellcheck="false" maxlength="120" autocomplete="off"></label>
+        </div>
+      </details>
       <button type="submit" class="primary">Record sale</button>
     </form>
   </section>

@@ -103,11 +103,23 @@ def normalized_sale(body):
         cumulative = (discount * running + subtotal // 2) // subtotal if subtotal else 0
         line["net"] = gross - (cumulative - allocated)
         allocated = cumulative
-    return {
+    sale = {
         "id": sale_id, "device": device, "time": timestamp.astimezone(timezone.utc).isoformat(timespec="milliseconds"),
         "payment": body["payment"], "items": items, "subtotal": subtotal, "discount": discount,
         "total": subtotal - discount, "returns": [],
     }
+    # Optional. The register checks the format; here only the shape matters, so a queued sale is never stuck.
+    if body.get("customer"):
+        require(isinstance(body["customer"], dict))
+        customer = {}
+        for key, limit in (("name", 80), ("phone", 25), ("email", 120)):
+            value = body["customer"].get(key) or ""
+            require(isinstance(value, str) and len(value) <= limit)
+            if value.strip():
+                customer[key] = " ".join(value.split())
+        if customer:
+            sale["customer"] = customer
+    return sale
 
 
 class Ledger:

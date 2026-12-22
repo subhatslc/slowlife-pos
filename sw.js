@@ -1,4 +1,4 @@
-const cacheName = 'slowlife-pos-v14';
+const cacheName = 'slowlife-pos-v15';
 const assets = ['./', './index.html', './style.css', './app.js', './store.js', './register.js', './scanner.js', './label.js'];
 const decoder = './node_modules/@zxing/library/umd/index.min.js';
 // The label reader is large and rarely changes: saved the first time it is used, and kept across updates.

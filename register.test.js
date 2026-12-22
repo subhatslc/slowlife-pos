@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { addSale, addReturn, paise, productForBarcode } from './register.js';
+import { addSale, addReturn, customerDetails, paise, productForBarcode } from './register.js';
 
 const product = (sku, price) => ({ sku, name: sku, price, stock: 4 });
 const identity = id => ({ id, time: '2026-12-18T06:00:00Z' });
@@ -66,4 +66,13 @@ test('restocking a refund of goods from another location leaves stall stock alon
   addReturn(state, 'sale', new Map([['tea', 1], ['oil', 2]]), true, identity('refund'));
   assert.equal(tea.stock, 2);
   assert.equal(state.sales[0].returns[0].total, 2500);
+});
+
+test('customer details are optional and checked before saving', () => {
+  assert.equal(customerDetails({ name: ' ', phone: '', email: '' }), undefined);
+  assert.deepEqual(customerDetails({ name: ' Priya  S ', phone: '+91 98765 43210' }), { name: 'Priya S', phone: '+91 98765 43210' });
+  assert.deepEqual(customerDetails({ email: 'priya@example.com' }), { email: 'priya@example.com' });
+  assert.throws(() => customerDetails({ phone: '12ab' }), /phone/);
+  assert.throws(() => customerDetails({ phone: '123' }), /phone/);
+  assert.throws(() => customerDetails({ email: 'priya@' }), /email/);
 });

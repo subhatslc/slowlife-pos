@@ -650,10 +650,11 @@ class ZohoSync:
                         entry["discount"] = str(rupees(gross - line["net"]))
                     lines.append(entry)
                 cashier = sale.get("cashier", {}).get("name", "Unassigned")
+                customer = ", ".join(sale.get("customer", {}).values())
                 body = {
                     "customer_id": self.config["customer_id"], "date": day, "reference_number": reference,
                     "is_inclusive_tax": True, "discount_type": "item_level", "line_items": lines,
-                    "notes": f"Stall sale. Paid by {sale['payment']}. Cashier: {cashier}.",
+                    "notes": f"Stall sale. Paid by {sale['payment']}. Cashier: {cashier}." + (f" Customer: {customer}" if customer else ""),
                 }
                 for key in ("place_of_supply", "template_id"):
                     if self.config.get(key):

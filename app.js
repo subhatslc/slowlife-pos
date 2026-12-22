@@ -1,5 +1,5 @@
 import { transaction } from './store.js';
-import { addSale, paise, productForBarcode } from './register.js';
+import { addSale, paise, productForBarcode, customerDetails } from './register.js';
 import { createScanner } from './scanner.js';
 import { labelDecoder } from './label.js';
 
@@ -85,6 +85,7 @@ function setRole(next) {
   cart.clear();
   cartSources.clear();
   bill.reset();
+  byId('customer-details').open = false;
   byId('confirm-payment').hidden = true;
   selectView('checkout');
   if (state) renderCheckout();
@@ -511,11 +512,15 @@ function renderSales() {
   byId('history').replaceChildren(...daily.map(entry => {
     const row = element('article', undefined, 'row');
     const zohoText = entry.type === 'Sale' ? zohoLabel(entry) : '';
-    row.append(element('strong', entry.type + ' · ' + money(entry.total)), element('small', entry.reference + ' · ' + entry.payment + ' · ' + entry.cashier.name + (zohoText ? ' · ' + zohoText : '')));
+    row.append(element('strong', entry.type + ' · ' + money(entry.total)), element('small', entry.reference + ' · ' + entry.payment + ' · ' + entry.cashier.name + (entry.customer ? ' · ' + customerText(entry) : '') + (zohoText ? ' · ' + zohoText : '')));
     if (entry.type === 'Sale') row.append(button('Receipt', () => receipt(entry, true)));
     return row;
   }));
   if (!daily.length) byId('history').append(element('p', 'No transactions on this date.'));
+}
+
+function customerText(sale) {
+  return ['name', 'phone', 'email'].map(key => sale.customer?.[key]).filter(Boolean).join(' · ');
 }
 
 function receipt(sale, allowReturn = false) {
@@ -525,6 +530,7 @@ function receipt(sale, allowReturn = false) {
     panel.append(element('p', item.quantity + ' × ' + item.name + (item.locationName ? ' (from ' + item.locationName + ')' : '') + ' · ' + money(item.price * item.quantity)));
   }
   panel.append(element('p', 'Discount ' + money(sale.discount)), element('strong', 'Paid ' + money(sale.total) + ' by ' + sale.payment), element('p', 'Served by ' + cashierOf(sale).name));
+  if (sale.customer) panel.append(element('p', 'Customer: ' + customerText(sale)));
   if (sale.returns.length) panel.append(element('p', 'Refunded ' + money(sale.returns.reduce((sum, refund) => sum + refund.total, 0))));
   panel.append(element('p', 'Payment receipt only. Tax invoice is issued separately if applicable.'));
   if (allowReturn && role === 'admin' && sale.items.some(item => sale.returns.flatMap(refund => refund.items).filter(line => line.sku === item.sku).reduce((sum, line) => sum + line.quantity, 0) < item.quantity)) {
@@ -716,6 +722,8 @@ bill.addEventListener('submit', event => {
       const payment = bill.elements.payment.value;
       const discount = paise(bill.elements.discount.value);
       const confirmed = bill.elements.confirmed.checked;
+      const customer = customerDetails({ name: bill.elements.customerName.value, phone: bill.elements.customerPhone.value, email: bill.elements.customerEmail.value });
+      if (customer) key.customer = customer;
       let sale;
       await update(data => {
         data.pending ??= [];
@@ -729,10 +737,15 @@ bill.addEventListener('submit', event => {
       byId('search').value = '';
       searchZoho();
       bill.reset();
+      byId('customer-details').open = false;
       byId('confirm-payment').hidden = true;
       renderCheckout();
       receipt(sale);
       void syncRegister();
+    } catch (error) {
+      // The message is at the top of the page, out of sight of this button on a phone.
+      requestAnimationFrame(() => byId('notice').scrollIntoView({ block: 'center' }));
+      throw error;
     } finally {
       delete bill.dataset.saving;
     }
@@ -810,8 +823,11 @@ byId('report-cashier').addEventListener('change', () => run(async () => renderSa
 byId('refresh-sales').addEventListener('click', () => run(loadDashboard));
 byId('export').addEventListener('click', () => run(() => {
   if (role !== 'admin' || byId('export').disabled) return;
-  const rows = [['Date and time (UTC)', 'Transaction', 'Receipt', 'Type', 'Payment', 'Cashier', 'Amount INR']];
-  for (const entry of entries()) rows.push([entry.time, entry.id, entry.reference, entry.type, entry.payment, entry.cashier.name, (entry.total / 100).toFixed(2)]);
+  const rows = [['Date and time (UTC)', 'Transaction', 'Receipt', 'Type', 'Payment', 'Cashier', 'Amount INR', 'Customer name', 'Customer phone', 'Customer email']];
+  // A leading apostrophe stops a spreadsheet from treating typed text such as +91… or =… as a formula.
+  const typed = value => /^[=+\-@]/.test(value ?? '') ? "'" + value : value ?? '';
+  for (const entry of entries()) rows.push([entry.time, entry.id, entry.reference, entry.type, entry.payment, entry.cashier.name, (entry.total / 100).toFixed(2),
+    typed(entry.customer?.name), typed(entry.customer?.phone), typed(entry.customer?.email)]);
   const csv = rows.map(row => row.map(value => '"' + String(value).replaceAll('"', '""') + '"').join(',')).join('\r\n');
   const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
   const link = element('a');

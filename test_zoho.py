@@ -326,6 +326,23 @@ class ZohoSyncTest(unittest.TestCase):
         self.sync.refresh_catalog(full=False)
         self.assertEqual({p["sku"]: p["stock"] for p in self.sync.catalog()}, {"PEP10": 10, "LAV10": 4})
 
+    def test_customer_details_are_optional_and_noted_on_the_invoice(self):
+        self.sync.refresh_catalog(full=True)
+        line = {"sku": "PEP10", "name": "Peppermint", "price": 35000, "quantity": 1, "zoho": "11"}
+        body = {"id": str(uuid4()), "device": str(uuid4()), "time": datetime.now(timezone.utc).isoformat(), "payment": "Cash", "discount": 5000, "items": [line]}
+        self.assertNotIn("customer", normalized_sale(body))
+        self.assertNotIn("customer", normalized_sale({**body, "customer": {"name": "  "}}))
+        sale = normalized_sale({**body, "customer": {"name": "Priya", "phone": "+91 98765 43210", "other": "x"}})
+        self.assertEqual(sale["customer"], {"name": "Priya", "phone": "+91 98765 43210"})
+        with self.assertRaises(Exception):
+            normalized_sale({**body, "customer": {"name": "x" * 81}})
+        self.ledger.add(sale)
+        self.ledger.add(sale)  # sent twice by the phone
+        self.sync.post_pending()
+        invoice, = self.fake.invoices.values()
+        self.assertIn("Customer: Priya, +91 98765 43210", invoice["notes"])
+        self.assertEqual(invoice["total"], 300)
+
     def test_lost_reply_does_not_create_a_second_invoice(self):
         self.sync.refresh_catalog(full=True)
         sale = self.sell([{"sku": "PEP10", "name": "Peppermint", "price": 35000, "quantity": 1}])

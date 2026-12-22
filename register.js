@@ -5,6 +5,18 @@ export function paise(input) {
   return Number(rupees) * 100 + Number(fraction.padEnd(2, '0'));
 }
 
+/** Optional customer details for a sale; undefined when nothing was entered. */
+export function customerDetails({ name = '', phone = '', email = '' }) {
+  const clean = value => value.replace(/\s+/g, ' ').trim();
+  const customer = { name: clean(name), phone: clean(phone), email: clean(email) };
+  if (customer.phone && (!/^\+?[\d\s().-]+$/.test(customer.phone) || !/^\d{7,15}$/.test(customer.phone.replace(/\D/g, '')))) {
+    throw new Error('Check the customer phone number, or leave it empty.');
+  }
+  if (customer.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customer.email)) throw new Error('Check the customer email, or leave it empty.');
+  const entered = Object.fromEntries(Object.entries(customer).filter(([, value]) => value));
+  return Object.keys(entered).length ? entered : undefined;
+}
+
 export function addSale(state, cart, discount, payment, confirmed, identity) {
   if (!cart.size) throw new Error('Add a product to the sale.');
   if (payment !== 'Cash' && !confirmed) throw new Error('Confirm the payment first.');

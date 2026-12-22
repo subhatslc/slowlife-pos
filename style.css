@@ -98,3 +98,6 @@ dialog form[method=dialog]{display:flex;justify-content:end;gap:.5rem;margin-top
 .zoho-product .locations{display:block;margin-top:.2rem;line-height:1.35}
 .zoho-product .elsewhere{color:#8a5a00}
 .products .search-status{grid-column:1/-1;margin:0;color:var(--muted);font-size:.9rem}
+
+#customer-details summary{cursor:pointer;font-size:.88rem;font-weight:600;padding:.35rem 0}
+#customer-details .fields{padding:.4rem 0}
