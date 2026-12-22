@@ -1,6 +1,7 @@
 import { transaction } from './store.js';
 import { addSale, paise, productForBarcode } from './register.js';
 import { createScanner } from './scanner.js';
+import { labelDecoder } from './label.js';
 
 const byId = id => document.getElementById(id);
 const currency = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' });
@@ -69,7 +70,7 @@ function setRole(next) {
   user = next?.role ? next : null;
   role = user?.role;
   clearDashboard();
-  for (const id of ['receipt-dialog', 'return-dialog', 'scanner-dialog', 'cashier-password-dialog']) {
+  for (const id of ['receipt-dialog', 'return-dialog', 'scanner-dialog', 'label-dialog', 'cashier-password-dialog']) {
     if (byId(id).open) byId(id).close();
   }
   byId('receipt').replaceChildren();
@@ -668,6 +669,37 @@ byId('search').addEventListener('keydown', event => {
   if (match) run(async () => { addZohoResult(match); byId('notice').textContent = match.name + ' added.'; });
 });
 byId('scan-barcode').addEventListener('click', createScanner(byId('scanner-dialog'), addScannedBarcode));
+
+let labelProducts = [];
+function showLabelMatches(products) {
+  byId('label-matches').replaceChildren(element('p', products.length > 1 ? 'Which product is it?' : 'Tap to add it to the bill:'), ...products.map(item => {
+    const choice = button('', async () => {
+      byId('label-dialog').close();
+      state = await transaction();
+      const quantity = item.locations ? addZohoResult(item) : addToCart(state.products.find(product => product.sku === item.sku));
+      byId('notice').textContent = item.name + ' added. Quantity in cart: ' + quantity + '.';
+    });
+    choice.className = 'product';
+    choice.append(element('strong', item.name), element('span', money(item.price)));
+    return choice;
+  }));
+}
+const scanLabel = createScanner(byId('label-dialog'), () => {}, {
+  hint: 'Hold the front label close and steady, so the product name fills the picture.',
+  prepare: () => {
+    byId('label-dialog').querySelector('[role=status]').textContent = 'Preparing the label reader. The first time can take a minute…';
+    return labelDecoder(labelProducts, showLabelMatches)();
+  },
+});
+byId('scan-label').addEventListener('click', () => run(async () => {
+  byId('label-matches').replaceChildren();
+  labelProducts = state.products;
+  if (zohoMode && navigator.onLine) {
+    // Compare with every product, so one that is not at the stall is not mistaken for one that is.
+    try { labelProducts = (await api('zoho/products')).items; } catch { /* the stall products still work */ }
+  }
+  await scanLabel();
+}));
 bill.elements.discount.addEventListener('input', renderCheckout);
 bill.elements.payment.addEventListener('change', () => {
   byId('confirm-payment').hidden = bill.elements.payment.value === 'Cash';

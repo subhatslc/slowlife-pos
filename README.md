@@ -188,6 +188,20 @@ the computer on Wi-Fi does not enable the phone camera. For an HTTPS deployment,
 include the installed decoder at `node_modules/@zxing/library/umd/index.min.js`
 alongside the app and use sample data until staff authentication is in place.
 
+## Scan a product label at checkout
+
+**Scan label** reads the product name printed on the front label and shows the
+matching product; tap it to add one unit. If the label fits more than one
+product (French and Indian Lavender), it asks which. No photos or training are
+needed: a new product works as soon as its name is in the POS, provided the name
+on the label matches the name in Zoho.
+
+- Run `npm ci` in the POS folder after updating; it installs the reader.
+- Like the barcode scanner, it needs HTTPS on a phone.
+- The first use downloads about 7 MB from the POS server and keeps it on the
+  phone; later uses also work offline. Pictures never leave the phone.
+- Hold the **front** label close and steady. Back labels do not show the name.
+
 ## Integration boundary
 
 Before a Hostinger deployment, configure HTTPS, backups, and server-side credentials.

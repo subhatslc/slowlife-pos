@@ -46,6 +46,14 @@ class SearchTest(ZohoServerTest):
         self.assertEqual(self.names("o"), [])                                   # too short to search
         self.assertEqual(self.names(""), [])
 
+    def test_label_scanner_gets_every_product_with_locations(self):
+        status, data, _ = self.request("GET", "/api/zoho/products", self.cashier)
+        self.assertEqual(status, 200)
+        items = {item["name"]: item for item in data["items"]}
+        self.assertIn("Warehouse-only Oil", items)  # not at the stall, so it is not mistaken for something that is
+        self.assertEqual([loc["name"] for loc in items["Peppermint Oil 10ml"]["locations"]], ["Stall", "Main"])
+        self.assertEqual(self.request("GET", "/api/zoho/products")[0], 401)
+
     def test_exact_sku_comes_first(self):
         self.fake.items["14"] = {"item_id": "14", "name": "TSLC Lavender Gift Box", "sku": "LAV10-BOX", "rate": 900,
                                  "tax_percentage": 18, "product_type": "goods", "stock": {MAIN: 3}}

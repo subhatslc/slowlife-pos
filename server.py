@@ -28,9 +28,15 @@ STATIC = {
     "/": "index.html", "/index.html": "index.html", "/app.js": "app.js",
     "/register.js": "register.js", "/store.js": "store.js", "/scanner.js": "scanner.js",
     "/style.css": "style.css", "/sw.js": "sw.js",
+    "/label.js": "label.js",
+    **{f"/{path}": path for path in (
+        "node_modules/tesseract.js/dist/tesseract.esm.min.js", "node_modules/tesseract.js/dist/worker.min.js",
+        "node_modules/tesseract.js-core/tesseract-core-lstm.wasm.js", "node_modules/tesseract.js-core/tesseract-core-simd-lstm.wasm.js",
+        "node_modules/tesseract.js-core/tesseract-core-relaxedsimd-lstm.wasm.js",
+        "node_modules/@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz")},
     "/node_modules/@zxing/library/umd/index.min.js": "node_modules/@zxing/library/umd/index.min.js",
 }
-MIME = {".js": "text/javascript", ".html": "text/html", ".css": "text/css"}
+MIME = {".js": "text/javascript", ".html": "text/html", ".css": "text/css", ".gz": "application/gzip"}
 
 
 class ClientError(Exception):
@@ -279,7 +285,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         if cookie:
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
@@ -519,7 +525,7 @@ class Handler(BaseHTTPRequestHandler):
             path = ROOT / STATIC[url.path]
             if not path.is_file():
                 raise ClientError(404, "File unavailable.")
-            self.send_bytes(200, path.read_bytes(), MIME[path.suffix] + "; charset=utf-8")
+            self.send_bytes(200, path.read_bytes(), MIME[path.suffix] + ("" if path.suffix == ".gz" else "; charset=utf-8"))
             return
         token, user = self.session()
         role = user and user["role"]
@@ -573,6 +579,10 @@ class Handler(BaseHTTPRequestHandler):
             query = parse_qs(url.query).get("q", [""])[0]
             require(len(query) <= 200)
             return self.reply(self.server.zoho.search(query))
+        if action == ("GET", "/api/zoho/products"):
+            if not self.server.zoho:
+                raise ClientError(400, "Zoho is not connected.")
+            return self.reply({"items": self.server.zoho.all_products()})
         if action == ("GET", "/api/zoho"):
             return self.reply(self.zoho_report())
         if action == ("POST", "/api/zoho"):

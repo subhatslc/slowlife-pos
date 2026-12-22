@@ -6,6 +6,8 @@
     "test": "node --test"
   },
   "dependencies": {
-    "@zxing/library": "0.21.3"
+    "@tesseract.js-data/eng": "1.0.0",
+    "@zxing/library": "0.21.3",
+    "tesseract.js": "7.0.0"
   }
 }

@@ -66,7 +66,8 @@ function cameraError(error) {
   }
 }
 
-export function createScanner(dialog, onBarcode) {
+// Options for other kinds of scanning: a hint, and a function that prepares the frame decoder.
+export function createScanner(dialog, onBarcode, { hint = 'Hold one product barcode in view.', prepare = frameDecoder } = {}) {
   const video = dialog.querySelector('video');
   const status = dialog.querySelector('[role=status]');
   let current;
@@ -98,7 +99,7 @@ export function createScanner(dialog, onBarcode) {
       if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
         throw new Error('Open the POS over HTTPS to use your phone camera. You can enter the barcode manually here.');
       }
-      const decode = await frameDecoder();
+      const decode = await prepare();
       if (current !== session) return;
       const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } });
       if (current !== session) {
@@ -110,11 +111,11 @@ export function createScanner(dialog, onBarcode) {
       video.hidden = false;
       await video.play();
       if (current !== session) return;
-      status.textContent = 'Hold one product barcode in view.';
+      status.textContent = hint;
       const tick = async () => {
         if (current !== session) return;
         try {
-          const barcode = video.readyState >= 2 ? await decode(video) : undefined;
+          const barcode = video.readyState >= 2 ? await decode(video, () => current === session) : undefined;
           if (current !== session) return;
           if (barcode) {
             close();

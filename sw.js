@@ -1,6 +1,9 @@
-const cacheName = 'slowlife-pos-v13';
-const assets = ['./', './index.html', './style.css', './app.js', './store.js', './register.js', './scanner.js'];
+const cacheName = 'slowlife-pos-v14';
+const assets = ['./', './index.html', './style.css', './app.js', './store.js', './register.js', './scanner.js', './label.js'];
 const decoder = './node_modules/@zxing/library/umd/index.min.js';
+// The label reader is large and rarely changes: saved the first time it is used, and kept across updates.
+const labelCache = 'slowlife-label-reader-7.0.0';
+const labelFiles = ['tesseract.js/', 'tesseract.js-core/', '@tesseract.js-data/'].map(path => new URL('./node_modules/' + path, self.location).href);
 self.addEventListener('install', event => event.waitUntil((async () => {
   const cache = await caches.open(cacheName);
   await cache.addAll(assets);
@@ -10,6 +13,7 @@ self.addEventListener('install', event => event.waitUntil((async () => {
 })()));
 self.addEventListener('activate', event => event.waitUntil((async () => {
   for (const key of await caches.keys()) {
+    if (key.startsWith('slowlife-label-reader-') && key !== labelCache) await caches.delete(key);
     if (key.startsWith('slowlife-pos-') && key !== cacheName) await caches.delete(key);
   }
   await self.clients.claim();
@@ -17,8 +21,9 @@ self.addEventListener('activate', event => event.waitUntil((async () => {
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
   const known = [...assets, decoder].some(asset => new URL(asset, self.location).href === url.href);
-  if (event.request.method === 'GET' && known) {
-    event.respondWith(caches.open(cacheName).then(async cache => {
+  const label = labelFiles.some(prefix => url.href.startsWith(prefix));
+  if (event.request.method === 'GET' && (known || label)) {
+    event.respondWith(caches.open(label ? labelCache : cacheName).then(async cache => {
       const cached = await cache.match(event.request);
       if (cached) return cached;
       const response = await fetch(event.request);

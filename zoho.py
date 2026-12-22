@@ -412,6 +412,13 @@ class ZohoSync:
         if stale and not self.status.get("freshening"):
             self.status["freshening"] = True
             threading.Thread(target=self.freshen, args=(stale,), daemon=True).start()
+        return {"items": self.name_locations(matches), "refreshing": bool(stale)}
+
+    def all_products(self):
+        """Every saved product, shaped like search results, for matching a label read by the camera."""
+        return self.name_locations(self.search_saved("", None))
+
+    def name_locations(self, matches):
         try:
             names = self.location_names()
         except ZohoError:
@@ -422,7 +429,7 @@ class ZohoSync:
             known = [loc for loc in names if loc in stock] + [loc for loc in stock if loc not in names and stock[loc] > 0]
             match["locations"] = [{"id": loc, "name": names.get(loc, "Location " + loc), "stock": stock[loc], "stall": loc == stall}
                                   for loc in sorted(known, key=lambda loc: (loc != stall, names.get(loc, loc).lower()))]
-        return {"items": matches, "refreshing": bool(stale)}
+        return matches
 
     def search_saved(self, text, limit):
         words = text.lower().split()
