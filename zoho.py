@@ -21,12 +21,18 @@ INDIA_API = "https://www.zohoapis.in"
 DEFAULT_PAYMENT_MODES = {"Cash": "Cash", "UPI": "Bank Transfer", "Card": "Credit Card"}
 FINISHED = ("paid", "skipped")
 MAX_ATTEMPTS = 6
+BULK_SIZE = 50          # items read with one API call
+LIMIT_PAUSE = 30 * 60   # seconds without API calls after Zoho's daily limit is reached
 
 
 class ZohoError(Exception):
     def __init__(self, message, *, retry=True):
         self.retry = retry
         super().__init__(message)
+
+
+class ZohoLimitError(ZohoError):
+    """The organisation's daily API allowance is used up; nothing will work until Zoho resets it."""
 
 
 def load_config(path):
@@ -77,6 +83,12 @@ class ZohoClient:
         self.lock = threading.Lock()
         self.min_interval = min_interval  # Zoho allows about 100 calls a minute per organisation.
         self.last_call = 0
+        self.paused_until = 0  # time.time() until which no calls are made, after the daily limit
+        self.limit_message = ""
+
+    def resume(self):
+        """Try Zoho again now, even if the daily limit was reached a moment ago."""
+        self.paused_until = 0
 
     def access_token(self):
         if self.token and time.monotonic() < self.token_expires:
@@ -102,6 +114,12 @@ class ZohoClient:
             except ValueError:
                 body = {}
             message = body.get("message") or body.get("error") or f"HTTP {error.code}"
+            # Code 45 is the daily limit; the per-minute limit (code 44) clears by itself.
+            if str(body.get("code")) == "45" or "maximum call rate limit" in str(message):
+                self.paused_until = time.time() + LIMIT_PAUSE
+                self.limit_message = (f"Zoho's daily API limit is used up ({message}). The POS keeps the last stock it read "
+                                      "and tries again every 30 minutes.")
+                raise ZohoLimitError(self.limit_message) from None
             # 4xx other than rate limits and expired sign-ins will not fix themselves on retry.
             retry = error.code in (401, 408, 429) or error.code >= 500
             if error.code == 401:
@@ -112,6 +130,8 @@ class ZohoClient:
 
     def call(self, method, path, params=None, body=None):
         with self.lock:
+            if time.time() < self.paused_until:
+                raise ZohoLimitError(self.limit_message)
             wait = self.last_call + self.min_interval - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
@@ -135,6 +155,20 @@ class ZohoClient:
             if not result.get("page_context", {}).get("has_more_page"):
                 return
             page += 1
+
+    def items(self, item_ids):
+        """Full item details, many items per API call. Reading items one by one can use up the daily limit."""
+        for start in range(0, len(item_ids), BULK_SIZE):
+            batch = [str(item_id) for item_id in item_ids[start:start + BULK_SIZE]]
+            try:
+                found = self.call("GET", "/itemdetails", {"item_ids": ",".join(batch)}).get("items", [])
+            except ZohoError as error:
+                if error.retry:
+                    raise
+                found = []  # for example one deleted item in the batch: read these one by one
+            details = {str(item.get("item_id")): item for item in found if all(key in item for key in ("name", "rate", "locations"))}
+            for item_id in batch:
+                yield details.get(item_id) or self.call("GET", f"/items/{item_id}")["item"]
 
 
 def paise(value):
@@ -203,14 +237,14 @@ class ZohoSync:
             else:
                 with self.ledger.connect() as db:
                     ids = [row[0] for row in db.execute("SELECT item_id FROM zoho_items WHERE active=1")]
-            for item_id in ids:
+            for item in self.client.items(ids):
                 if self.stop.is_set():
                     return
-                item = self.client.call("GET", f"/items/{item_id}")["item"]
                 self.save_item(item)
             if full:
                 with self.ledger.connect() as db:
                     db.execute(f"UPDATE zoho_items SET active=0 WHERE item_id NOT IN ({','.join('?' * len(ids))})", ids)
+                    db.execute("INSERT OR REPLACE INTO meta VALUES ('zoho_full_read', ?)", (now(),))
             self.status.update(catalog=now(), catalog_error=None)
         except ZohoError as error:
             self.status["catalog_error"] = str(error)
@@ -350,19 +384,19 @@ class ZohoSync:
         try:
             listed = self.client.call("GET", "/items", {"search_text": text, "filter_by": "Status.Active", "per_page": 10}).get("items", [])
             prefix = self.config["item_name_prefix"]
-            for item in [i for i in listed if i.get("product_type", "goods") == "goods" and i.get("sku")
-                         and is_pos_item(i.get("name"), prefix)][:5]:
-                self.save_item(self.client.call("GET", f"/items/{item['item_id']}")["item"])
+            wanted = [i["item_id"] for i in listed if i.get("product_type", "goods") == "goods" and i.get("sku")
+                      and is_pos_item(i.get("name"), prefix)][:5]
+            for item in self.client.items(wanted):
+                self.save_item(item)
         except ZohoError:
             pass  # offline or rate-limited: the saved copy is the best answer for now
 
     def freshen(self, item_ids):
         try:
-            for item_id in item_ids:
-                try:
-                    self.save_item(self.client.call("GET", f"/items/{item_id}")["item"])
-                except ZohoError:
-                    return
+            for item in self.client.items(item_ids):
+                self.save_item(item)
+        except ZohoError:
+            pass  # the saved copy stays in use
         finally:
             self.status["freshening"] = False
 
@@ -591,6 +625,9 @@ class ZohoSync:
                 return
             try:
                 self.post_sale(sale)
+            except ZohoLimitError as error:
+                # Not the sale's fault: keep it waiting without using up its attempts.
+                self.record(sale["id"], state="retrying", message=str(error), next_try=self.client.paused_until)
             except ZohoError as error:
                 attempts = self.record(sale["id"])["attempts"] + 1
                 give_up = not error.retry or attempts >= MAX_ATTEMPTS
@@ -601,6 +638,7 @@ class ZohoSync:
 
     def retry(self, sale_id):
         self.record(sale_id, state="pending", attempts=0, next_try=0, message=None)
+        self.client.resume()
         self.wake.set()
 
     def mark_checked(self, sale_id):
@@ -634,13 +672,25 @@ class ZohoSync:
         while not self.stop.is_set():
             self.post_pending()
             if self.full_refresh.is_set() or first or time.monotonic() >= next_stock:
-                full = first and not self.has_catalog() or self.full_refresh.is_set()
-                self.full_refresh.clear()
+                if self.full_refresh.is_set():
+                    self.client.resume()
+                    self.forget_full_read()
+                    self.full_refresh.clear()
+                # A full read that was cut short is started again, or products would stay missing.
+                full = first and not self.has_catalog() or not self.full_read_done()
                 self.refresh_catalog(full)
                 first = False
                 next_stock = time.monotonic() + self.config["stock_refresh_minutes"] * 60
             self.wake.wait(20)
             self.wake.clear()
+
+    def full_read_done(self):
+        with self.ledger.connect() as db:
+            return db.execute("SELECT 1 FROM meta WHERE key='zoho_full_read'").fetchone() is not None
+
+    def forget_full_read(self):
+        with self.ledger.connect() as db:
+            db.execute("DELETE FROM meta WHERE key='zoho_full_read'")
 
     def has_catalog(self):
         with self.ledger.connect() as db:

@@ -57,7 +57,7 @@ class PrefixTest(ZohoServerTest):
     def test_full_read_asks_zoho_for_tslc_names_only(self):
         listing = [query for method, path, query in self.fake.calls if method == "GET" and path == "/inventory/v1/items"]
         self.assertTrue(listing and all(query.get("name_startswith") == "TSLC" for query in listing))
-        details = {path.rsplit("/", 1)[-1] for method, path, _ in self.fake.calls if path.startswith("/inventory/v1/items/")}
+        details = {item_id for _, path, query in self.fake.calls if path == "/inventory/v1/itemdetails" for item_id in query["item_ids"].split(",")}
         self.assertEqual(details, {PEPPERMINT, LAVENDER, WAREHOUSE_ONLY})  # other items' stock is never fetched
 
     def test_checkout_search_finds_only_tslc_items(self):

@@ -74,6 +74,10 @@ on each device. When Zoho is connected:
 - Products, prices and stock come from one **stall location** in Zoho Inventory
   and are shared by every device. Sales lower stock in the POS straight away,
   and the POS re-reads Zoho every 30 minutes.
+  Up to 50 products are read per API call. If the organisation's daily Zoho
+  API limit is used up (other Zoho integrations share it), the POS keeps
+  selling from the last stock it read, holds sales, and tries again every
+  30 minutes.
 - Each stall sale becomes a **paid Zoho invoice** for the stall location, under
   one walk-in customer. The invoice reference is the POS receipt number
   (`TSLC-…`), the note names the cashier, and the payment uses the sale's

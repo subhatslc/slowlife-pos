@@ -43,6 +43,7 @@ class FakeZoho(ThreadingHTTPServer):
                           {"location_id": MAIN, "location_name": "Main", "status": "active"},
                           {"location_id": "902", "location_name": "Old godown", "status": "inactive"}]
         self.transfer_orders = {}
+        self.limited = False           # the daily API limit is used up
         self.down = False              # every API call fails with 503
         self.lose_create_reply = False  # transfer order is created, but the reply is lost
         self.fail_mark = False          # mark-as-received fails once
@@ -53,6 +54,11 @@ class FakeZoho(ThreadingHTTPServer):
             {"contact_id": "79", "contact_name": "Asha Retail", "contact_type": "customer", "notes": "walk-in buyer"},
         ]
         self.codes = {"good-code"}
+
+    def details(self, item_id):
+        item = self.items[item_id]
+        locations = [{"location_id": loc, "location_stock_on_hand": str(qty)} for loc, qty in item["stock"].items()]
+        return {**{k: v for k, v in item.items() if k != "stock"}, "locations": locations}
 
 
 class FakeHandler(BaseHTTPRequestHandler):
@@ -149,6 +155,8 @@ class FakeHandler(BaseHTTPRequestHandler):
         server = self.server
         server.calls.append(("GET", url.path, query))
         parts = url.path.split("/")
+        if server.limited:
+            return self.reply({"code": 45, "message": "The API call for this organization has exceeded the maximum call rate limit of 7,500"}, 429)
         if server.down and url.path != "/oauth/v2/token":
             return self.reply({"code": 1, "message": "Service unavailable"}, 503)
         if url.path == "/inventory/v1/organizations":
@@ -167,6 +175,11 @@ class FakeHandler(BaseHTTPRequestHandler):
         if url.path == "/inventory/v1/transferorders":
             found = [o for o in server.transfer_orders.values() if o["transfer_order_number"] == query.get("transfer_order_number")]
             return self.reply({"code": 0, "transfer_orders": found})
+        if url.path == "/inventory/v1/itemdetails":
+            ids = query["item_ids"].split(",")
+            if any(item_id not in server.items for item_id in ids):
+                return self.reply({"code": 2006, "message": "Item does not exist."}, 404)
+            return self.reply({"code": 0, "items": [server.details(item_id) for item_id in ids]})
         if url.path.startswith("/inventory/v1/items/") and parts[-1] not in server.items:
             return self.reply({"code": 2006, "message": "Item does not exist."}, 404)
         if url.path == "/inventory/v1/items":
@@ -175,9 +188,7 @@ class FakeHandler(BaseHTTPRequestHandler):
                      if text in (item["name"] + " " + item["sku"]).lower()]
             return self.reply({"code": 0, "items": items, "page_context": {"has_more_page": False}})
         if url.path.startswith("/inventory/v1/items/"):
-            item = server.items[parts[-1]]
-            locations = [{"location_id": loc, "location_stock_on_hand": str(qty)} for loc, qty in item["stock"].items()]
-            return self.reply({"code": 0, "item": {**{k: v for k, v in item.items() if k != "stock"}, "locations": locations}})
+            return self.reply({"code": 0, "item": server.details(parts[-1])})
         if url.path == "/inventory/v1/invoices":
             found = [i for i in server.invoices.values() if i["reference_number"] == query.get("reference_number")]
             return self.reply({"code": 0, "invoices": found})
@@ -221,6 +232,50 @@ class ZohoSyncTest(unittest.TestCase):
         self.assertEqual((products["PEP10"]["stock"], products["PEP10"]["price"], products["PEP10"]["barcode"]), (12, 35000, "8901234567890"))
         self.sync.set_barcode("12", "123456")
         self.assertEqual({p["sku"]: p["barcode"] for p in self.sync.catalog()}["LAV10"], "123456")
+
+    def test_stock_read_uses_few_api_calls(self):
+        for number in range(100, 220):
+            self.fake.items[str(number)] = {"item_id": str(number), "name": f"TSLC Oil {number}", "sku": f"OIL{number}", "rate": 100,
+                                            "product_type": "goods", "stock": {STALL: 3}}
+        self.sync.refresh_catalog(full=True)
+        self.assertEqual(len(self.sync.catalog()), 122)
+        self.fake.calls.clear()
+        self.sync.refresh_catalog(full=False)
+        self.assertEqual([path for _, path, _ in self.fake.calls], ["/inventory/v1/itemdetails"] * 3)
+
+    def test_daily_limit_pauses_calls_and_keeps_stock_and_sales(self):
+        self.sync.refresh_catalog(full=True)
+        self.fake.limited = True
+        self.sync.refresh_catalog(full=False)
+        self.assertIn("daily API limit", self.sync.summary()["catalogError"])
+        self.assertEqual(len(self.sync.catalog()), 2)
+        sale = self.sell([{"sku": "PEP10", "name": "Peppermint", "price": 35000, "quantity": 1, "zoho": "11"}])
+        self.fake.calls.clear()
+        for _ in range(zoho.MAX_ATTEMPTS + 1):
+            self.sync.record(sale["id"], next_try=0)
+            self.sync.post_pending()
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.sync.statuses([sale["id"]])[sale["id"]]["state"], "retrying")
+        self.fake.limited = False
+        self.sync.client.resume()
+        self.sync.record(sale["id"], next_try=0)
+        self.sync.post_pending()
+        self.assertEqual(self.sync.statuses([sale["id"]])[sale["id"]]["state"], "paid")
+
+    def test_full_read_cut_short_by_the_limit_is_done_again(self):
+        self.fake.limited = True
+        self.sync.refresh_catalog(full=True)
+        self.assertFalse(self.sync.full_read_done())
+        self.fake.limited = False
+        self.sync.client.resume()
+        self.sync.start()
+        self.addCleanup(self.sync.wake.set)
+        self.addCleanup(self.sync.stop.set)
+        deadline = time.monotonic() + 5
+        while not self.sync.full_read_done() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(self.sync.full_read_done())
+        self.assertEqual(len(self.sync.catalog()), 2)
 
     def test_prices_without_gst_are_grossed_up(self):
         self.config["prices_include_gst"] = False
