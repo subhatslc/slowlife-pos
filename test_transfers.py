@@ -5,6 +5,7 @@ Runs the real POS server against the fake Zoho server from test_zoho.
 import json
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timezone
 from http.client import HTTPConnection
@@ -91,6 +92,62 @@ class ZohoServerTest(unittest.TestCase):
         })
         self.assertEqual(status, 200)
 
+
+
+class PauseTest(ZohoServerTest):
+    def act(self, action, cookie=None, **extra):
+        return self.request("POST", "/api/zoho", cookie or self.admin, {"action": action, **extra})[0]
+
+    def report(self):
+        return self.request("GET", "/api/zoho", self.admin)[1]
+
+    def test_only_admins_can_pause(self):
+        self.assertEqual(self.act("pause", self.cashier), 403)
+        self.assertFalse(self.report()["paused"])
+
+    def test_pause_stops_every_call_but_selling_continues(self):
+        self.request("GET", "/api/zoho/search?q=pepper", self.cashier)  # location names are now known
+        self.assertEqual(self.act("pause"), 200)
+        self.fake.calls.clear()
+        self.sell_at_stall(PEPPERMINT, 2)
+        self.sync.post_pending()
+        self.sync.refresh_catalog(full=False)
+        self.assertEqual(self.stall_catalog()[PEPPERMINT], 10)
+        self.sync.status.pop("locations")  # as after a restart
+        found = self.request("GET", "/api/zoho/search?q=pepper", self.cashier)[1]
+        self.assertEqual([loc["name"] for loc in found["items"][0]["locations"]], ["Stall", "Main"])
+        self.request("GET", "/api/zoho/search?q=nothing", self.cashier)
+        self.assertEqual(self.act("refresh"), 400)
+        status, data = self.move("to-stall", [(PEPPERMINT, 1)])
+        self.assertEqual(status, 502)
+        self.assertIn("paused", data["error"])
+        self.assertEqual(self.fake.calls, [])
+        report = self.report()
+        self.assertEqual((report["paused"], report["waiting"], report["attention"], report["catalogError"]), (True, 1, 0, None))
+
+    def test_pause_survives_a_restart(self):
+        self.act("pause")
+        again = zoho.ZohoSync(self.sync.config, self.ledger, zoho.ZohoClient(self.sync.config, min_interval=0))
+        self.assertTrue(again.paused)
+        again.set_paused(False)
+        self.assertFalse(zoho.ZohoSync(self.sync.config, self.ledger, zoho.ZohoClient(self.sync.config)).paused)
+
+    def test_resume_sends_waiting_sales_once_and_reads_stock(self):
+        self.act("pause")
+        self.sync.start()
+        self.addCleanup(self.sync.wake.set)
+        self.addCleanup(self.sync.stop.set)
+        self.sell_at_stall(PEPPERMINT, 2)
+        self.fake.items[LAVENDER]["stock"][STALL] = 9
+        time.sleep(0.2)
+        self.assertEqual(len(self.fake.invoices), 0)
+        self.assertEqual(self.act("resume"), 200)
+        deadline = time.monotonic() + 5
+        while self.stall_catalog() != {PEPPERMINT: 10, LAVENDER: 9} and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.stall_catalog(), {PEPPERMINT: 10, LAVENDER: 9})
+        self.assertEqual(len(self.fake.invoices), 1)
+        self.assertEqual((self.report()["posted"], self.report()["waiting"]), (1, 0))
 
 
 class TransferTest(ZohoServerTest):

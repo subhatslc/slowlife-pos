@@ -30,6 +30,7 @@ let dashboardSales = [];
 let reportRequest = 0;
 let syncing = false;
 let zohoMode = false;
+let zohoPaused = false;
 
 async function api(path, body) {
   const options = body === undefined ? {} : {
@@ -374,7 +375,11 @@ async function loadZoho() {
     card.append(element('small', label), element('h3', String(value)));
     return card;
   }));
-  byId('zoho-catalog').textContent = report.catalogError ? 'Could not read Zoho stock: ' + report.catalogError
+  zohoPaused = report.paused;
+  byId('pause-zoho').hidden = false;
+  byId('pause-zoho').textContent = zohoPaused ? 'Resume Zoho sync' : 'Pause Zoho sync';
+  byId('zoho-catalog').textContent = zohoPaused ? 'Zoho sync is paused. You can keep selling; sales wait here and are sent when you resume. Changes made in Zoho do not show in the POS until then.'
+    : report.catalogError ? 'Could not read Zoho stock: ' + report.catalogError
     : report.refreshing ? 'Reading stock from Zoho…'
     : report.catalog ? 'Stall stock last read from Zoho ' + new Date(report.catalog).toLocaleString('en-IN') : 'Stall stock not read yet.';
   byId('zoho-problems').replaceChildren(...report.problems.map(problem => {
@@ -725,6 +730,17 @@ byId('print').addEventListener('click', () => window.print());
 byId('report-date').value = date(Date.now());
 byId('report-date').addEventListener('change', () => run(loadDashboard));
 byId('refresh-zoho-sync').addEventListener('click', () => run(loadZoho));
+byId('pause-zoho').addEventListener('click', () => run(async () => {
+  const pause = !zohoPaused;
+  byId('pause-zoho').disabled = true;
+  try {
+    await api('zoho', { action: pause ? 'pause' : 'resume' });
+    byId('notice').textContent = pause ? 'Zoho sync paused.' : 'Zoho sync resumed. Sending waiting sales and reading stock.';
+    await loadZoho();
+  } finally {
+    byId('pause-zoho').disabled = false;
+  }
+}));
 byId('refresh-zoho').addEventListener('click', () => run(async () => {
   await api('zoho', { action: 'refresh' });
   byId('notice').textContent = 'Reading every item from Zoho. This can take a few minutes for a large catalogue; stock updates here as it finishes.';

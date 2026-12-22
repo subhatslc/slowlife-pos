@@ -442,7 +442,11 @@ class Handler(BaseHTTPRequestHandler):
         if not sync:
             raise ClientError(400, "Zoho is not connected.")
         action = body.get("action")
-        if action == "refresh":
+        if sync.paused and action in ("refresh", "retry"):
+            raise ClientError(400, "Zoho sync is paused. Resume it under Zoho sync first.")
+        if action in ("pause", "resume"):
+            sync.set_paused(action == "pause")
+        elif action == "refresh":
             sync.full_refresh.set()
             sync.wake.set()
         elif action in ("retry", "checked"):

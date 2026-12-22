@@ -35,6 +35,13 @@ class ZohoLimitError(ZohoError):
     """The organisation's daily API allowance is used up; nothing will work until Zoho resets it."""
 
 
+class ZohoPausedError(ZohoError):
+    """The admin paused Zoho sync; nothing is sent or read until it is resumed."""
+
+    def __init__(self):
+        super().__init__("Zoho sync is paused. Resume it under Zoho sync first.")
+
+
 def load_config(path):
     """Read zoho.json. Returns None when the POS should run without Zoho."""
     path = Path(path)
@@ -85,6 +92,7 @@ class ZohoClient:
         self.last_call = 0
         self.paused_until = 0  # time.time() until which no calls are made, after the daily limit
         self.limit_message = ""
+        self.paused = False  # set by the admin's Pause Zoho sync button
 
     def resume(self):
         """Try Zoho again now, even if the daily limit was reached a moment ago."""
@@ -130,6 +138,8 @@ class ZohoClient:
 
     def call(self, method, path, params=None, body=None):
         with self.lock:
+            if self.paused:
+                raise ZohoPausedError()
             if time.time() < self.paused_until:
                 raise ZohoLimitError(self.limit_message)
             wait = self.last_call + self.min_interval - time.monotonic()
@@ -219,6 +229,22 @@ class ZohoSync:
                 db.execute("DELETE FROM zoho_items")
             # Only sales made after Zoho was connected go to Zoho; older ones were never in its stock.
             db.execute("INSERT OR IGNORE INTO meta VALUES ('zoho_since', ?)", (now(),))
+            # A pause lasts until the admin resumes it, even if the POS is restarted.
+            self.client.paused = db.execute("SELECT 1 FROM meta WHERE key='zoho_paused'").fetchone() is not None
+
+    @property
+    def paused(self):
+        return self.client.paused
+
+    def set_paused(self, paused):
+        """Stop or restart every Zoho call. Sales made while paused wait, and are sent after resuming."""
+        with self.ledger.connect() as db:
+            if paused:
+                db.execute("INSERT OR IGNORE INTO meta VALUES ('zoho_paused', ?)", (now(),))
+            else:
+                db.execute("DELETE FROM meta WHERE key='zoho_paused'")
+        self.client.paused = paused
+        self.wake.set()
 
     # ---- catalog -------------------------------------------------------------------------
 
@@ -246,6 +272,8 @@ class ZohoSync:
                     db.execute(f"UPDATE zoho_items SET active=0 WHERE item_id NOT IN ({','.join('?' * len(ids))})", ids)
                     db.execute("INSERT OR REPLACE INTO meta VALUES ('zoho_full_read', ?)", (now(),))
             self.status.update(catalog=now(), catalog_error=None)
+        except ZohoPausedError:
+            pass  # read again after resuming
         except ZohoError as error:
             self.status["catalog_error"] = str(error)
         finally:
@@ -334,7 +362,15 @@ class ZohoSync:
             return cached[1]
         names = {loc["id"]: loc["name"] for loc in self.locations()}
         self.status["locations"] = (time.monotonic() + 3600, names)
+        with self.ledger.connect() as db:
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('zoho_locations', ?)", (json.dumps(names),))
         return names
+
+    def saved_location_names(self):
+        """The names last read from Zoho, for when it cannot be asked."""
+        with self.ledger.connect() as db:
+            row = db.execute("SELECT value FROM meta WHERE key='zoho_locations'").fetchone()
+        return json.loads(row[0]) if row else {}
 
     def search(self, text, limit=12):
         """Find Zoho products by name, SKU or barcode, with stock at each location.
@@ -350,14 +386,14 @@ class ZohoSync:
         if not matches:
             self.search_zoho(text)
             matches = self.search_saved(text, limit)
-        stale = [m["zoho"] for m in matches if m["checked"] < stamp(time.time() - 600)][:6]
+        stale = [] if self.paused else [m["zoho"] for m in matches if m["checked"] < stamp(time.time() - 600)][:6]
         if stale and not self.status.get("freshening"):
             self.status["freshening"] = True
             threading.Thread(target=self.freshen, args=(stale,), daemon=True).start()
         try:
             names = self.location_names()
         except ZohoError:
-            names = {}
+            names = self.saved_location_names()
         stall = str(self.config["location_id"])
         for match in matches:
             stock = match.pop("locations")
@@ -625,6 +661,8 @@ class ZohoSync:
                 return
             try:
                 self.post_sale(sale)
+            except ZohoPausedError:
+                return  # sales stay as they are and carry on after resuming
             except ZohoLimitError as error:
                 # Not the sale's fault: keep it waiting without using up its attempts.
                 self.record(sale["id"], state="retrying", message=str(error), next_try=self.client.paused_until)
@@ -660,7 +698,7 @@ class ZohoSync:
         waiting = len(self.queue()) + later
         return {
             "connected": True, "catalog": self.status["catalog"], "catalogError": self.status["catalog_error"],
-            "refreshing": self.status["refreshing"], "waiting": waiting,
+            "refreshing": self.status["refreshing"], "paused": self.paused, "waiting": waiting,
             "attention": counts.get("error", 0) + counts.get("review", 0), "posted": counts.get("paid", 0),
         }
 
@@ -670,6 +708,11 @@ class ZohoSync:
         next_stock = 0
         first = True
         while not self.stop.is_set():
+            if self.paused:
+                next_stock = 0  # read stock as soon as sync is resumed
+                self.wake.wait(20)
+                self.wake.clear()
+                continue
             self.post_pending()
             if self.full_refresh.is_set() or first or time.monotonic() >= next_stock:
                 if self.full_refresh.is_set():

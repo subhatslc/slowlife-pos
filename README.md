@@ -86,6 +86,10 @@ on each device. When Zoho is connected:
 - The admin's **Zoho sync** tab shows what was sent, what is waiting, and
   anything that needs attention (for example a Zoho total that differs from
   what was collected, or a product missing from Zoho), with **Try again**.
+- **Pause Zoho sync** on that tab stops every call to Zoho on all devices, and
+  stays on after a restart. Selling continues from the shared stock last read;
+  sales wait and are sent after **Resume Zoho sync**, which also re-reads
+  stock. **Move stock** is unavailable while paused.
 - Refunds are **not** sent to Zoho automatically. They are listed under
   **Zoho sync → Refunds to enter in Zoho**: create the sales return and credit
   note in Zoho, then click **Entered in Zoho**.
