@@ -202,6 +202,14 @@ def paise(value):
     return int(round(float(value or 0) * 100))
 
 
+def gst_percentage(item):
+    """The item's GST rate. Zoho India gives it under item_tax_preferences (within the state) and leaves tax_percentage at 0."""
+    if item.get("tax_percentage"):
+        return float(item["tax_percentage"])
+    rates = {tax.get("tax_specification"): float(tax.get("tax_percentage") or 0) for tax in item.get("item_tax_preferences") or []}
+    return rates.get("intra") or rates.get("inter") or 0
+
+
 def rupees(amount):
     return round(amount / 100, 2)
 
@@ -244,6 +252,16 @@ class ZohoSync:
                 # start again and read Zoho afresh (barcodes set in the POS are kept).
                 db.execute("ALTER TABLE zoho_items ADD COLUMN zoho_name TEXT NOT NULL DEFAULT ''")
                 db.execute("DELETE FROM zoho_items")
+            # Connected to another organisation or stall location: the saved stock belongs to the old one.
+            target = f"{config['organization_id']}:{config['location_id']}"
+            old = db.execute("SELECT value FROM meta WHERE key='zoho_target'").fetchone()
+            if old and old[0] != target:
+                db.execute("DELETE FROM zoho_items")
+                db.execute("DELETE FROM meta WHERE key IN ('zoho_full_read', 'zoho_locations')")
+                if old[0].split(":")[0] != config["organization_id"]:
+                    db.execute("DELETE FROM barcodes")
+                    db.execute("DELETE FROM meta WHERE key='zoho_since'")
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('zoho_target', ?)", (target,))
             # Only sales made after Zoho was connected go to Zoho; older ones were never in its stock.
             db.execute("INSERT OR IGNORE INTO meta VALUES ('zoho_since', ?)", (now(),))
             # A pause lasts until the admin resumes it, even if the POS is restarted.
@@ -315,7 +333,7 @@ class ZohoSync:
         quantity = locations.get(str(self.config["location_id"]), 0)
         price = paise(item.get("rate"))
         if not self.config["prices_include_gst"]:
-            price = round(price * (1 + float(item.get("tax_percentage") or 0) / 100))
+            price = round(price * (1 + gst_percentage(item) / 100))
         barcode = str(item.get("ean") or item.get("upc") or item.get("isbn") or "").strip()
         with self.ledger.connect() as db:
             db.execute("""
@@ -779,7 +797,17 @@ class ZohoSync:
             return db.execute("SELECT 1 FROM zoho_items LIMIT 1").fetchone() is not None
 
     def start(self):
-        threading.Thread(target=self.run, daemon=True, name="zoho-sync").start()
+        self.thread = threading.Thread(target=self.run, daemon=True, name="zoho-sync")
+        self.thread.start()
+
+    def finish(self, timeout=60):
+        """Stop the background worker. Returns False if it is still busy with a Zoho call."""
+        self.stop.set()
+        self.wake.set()
+        thread = getattr(self, "thread", None)
+        if thread:
+            thread.join(timeout)
+        return not (thread and thread.is_alive())
 
 
 def now():
@@ -808,6 +836,108 @@ def find_customers(client, text):
     return sorted((named or found).items(), key=lambda entry: entry[1].lower())
 
 
+def exchange_code(client_id, client_secret, code):
+    """Turn a Self Client code into a saved sign-in (the start of a zoho.json)."""
+    query = urllib.parse.urlencode({"grant_type": "authorization_code", "client_id": client_id,
+                                    "client_secret": client_secret, "code": code})
+    tokens = ZohoClient({}, min_interval=0).send(urllib.request.Request(INDIA_ACCOUNTS + "/oauth/v2/token?" + query, method="POST"))
+    if "refresh_token" not in tokens:
+        raise ZohoError("Zoho did not accept the code: " + str(tokens.get("error", "no sign-in returned")), retry=False)
+    return {"app": "books", "client_id": client_id, "client_secret": client_secret, "refresh_token": tokens["refresh_token"],
+            "accounts_url": INDIA_ACCOUNTS, "api_url": tokens.get("api_domain", INDIA_API)}
+
+
+class ZohoConnector:
+    """Connects the POS to Zoho Books from the admin's screen, one step at a time.
+
+    Nothing is saved until the last step, so an existing connection keeps working meanwhile.
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.draft = None
+        self.lists = {}
+        self.lock = threading.Lock()
+
+    def saved(self):
+        try:
+            return json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def describe(self):
+        """What the admin may see. Never includes the key."""
+        config = self.saved()
+        ready = all(config.get(key) for key in ("refresh_token", "organization_id", "location_id", "customer_id"))
+        return {"connected": ready, "canReuse": bool(config.get("refresh_token")) and config.get("app") == "books",
+                "organization": config.get("organization_name") or config.get("organization_id"),
+                "location": config.get("location_name") or config.get("location_id"),
+                "customer": config.get("customer_name") or config.get("customer_id"),
+                "pricesIncludeGst": config.get("prices_include_gst", True)}
+
+    def client(self):
+        if not self.draft:
+            raise ZohoError("Start again from the first step.", retry=False)
+        return ZohoClient(self.draft, min_interval=0)
+
+    def choose(self, kind, value, message):
+        found = self.lists.get(kind, {}).get(value)
+        if not found:
+            raise ZohoError(message, retry=False)
+        return found
+
+    @staticmethod
+    def options(found):
+        return [{"id": key, "name": name} for key, name in found.items()]
+
+    def sign_in(self, client_id=None, client_secret=None, code=None):
+        """Start with a new Zoho code or, without one, with the sign-in already saved."""
+        with self.lock:
+            if code:
+                draft = exchange_code(client_id, client_secret, code)
+            else:
+                draft = self.saved()
+                if not draft.get("refresh_token") or draft.get("app") != "books":
+                    raise ZohoError("There is no saved Zoho Books sign-in. Enter the details from Zoho.", retry=False)
+            self.draft, self.lists = draft, {}
+            client = self.client()
+            found = client.send(urllib.request.Request(
+                draft["api_url"] + APPS["books"][1] + "/organizations",
+                headers={"Authorization": "Zoho-oauthtoken " + client.access_token()}), "books").get("organizations", [])
+            self.lists["organization"] = {str(o["organization_id"]): o["name"] for o in found}
+            return self.options(self.lists["organization"])
+
+    def organization(self, organization_id):
+        with self.lock:
+            name = self.choose("organization", organization_id, "Choose an organisation from the list.")
+            self.draft = {**self.draft, "organization_id": organization_id, "organization_name": name}
+            self.lists.pop("customer", None)
+            self.lists["location"] = {str(l["location_id"]): l.get("location_name") or l.get("name") or str(l["location_id"])
+                                      for l in self.client().call("GET", "/locations").get("locations", [])
+                                      if l.get("status", "active") == "active"}
+            return self.options(self.lists["location"])
+
+    def customers(self, text):
+        with self.lock:
+            if not (self.draft or {}).get("organization_id"):
+                raise ZohoError("Choose the organisation first.", retry=False)
+            found = dict(find_customers(self.client(), text)[:25])
+            self.lists["customer"] = {**self.lists.get("customer", {}), **found}
+            return self.options(found)
+
+    def config(self, location_id, customer_id, prices_include_gst):
+        """The finished settings, ready to save."""
+        with self.lock:
+            location = self.choose("location", location_id, "Choose a stall location from the list.")
+            customer = self.choose("customer", customer_id, "Choose a customer from the list.")
+            config = {**self.draft, "location_id": location_id, "location_name": location, "customer_id": customer_id,
+                      "customer_name": customer, "prices_include_gst": prices_include_gst}
+            config.setdefault("payment_modes", DEFAULT_PAYMENT_MODES)
+            config.setdefault("payment_accounts", {})
+            config.setdefault("stock_refresh_minutes", 30)
+            return config
+
+
 def setup(config_path, ask=input):
     """Interactive one-time setup: turn a Self Client code into saved settings.
 
@@ -830,14 +960,10 @@ def setup(config_path, ask=input):
         client_id = ask("Client ID: ").strip()
         client_secret = ask("Client Secret: ").strip()
         code = ask("Generated code: ").strip()
-        query = urllib.parse.urlencode({"grant_type": "authorization_code", "client_id": client_id,
-                                        "client_secret": client_secret, "code": code})
-        tokens = ZohoClient({}, min_interval=0).send(urllib.request.Request(INDIA_ACCOUNTS + "/oauth/v2/token?" + query, method="POST"))
-        if "refresh_token" not in tokens:
-            raise SystemExit("Zoho did not accept the code: " + str(tokens.get("error", tokens)) +
-                             "\nCodes expire after the time you chose. Generate a new one and run setup again.")
-        config = {"app": "books", "client_id": client_id, "client_secret": client_secret, "refresh_token": tokens["refresh_token"],
-                  "accounts_url": INDIA_ACCOUNTS, "api_url": tokens.get("api_domain", INDIA_API)}
+        try:
+            config = exchange_code(client_id, client_secret, code)
+        except ZohoError as error:
+            raise SystemExit(f"{error}\nCodes expire after the time you chose. Generate a new one and run setup again.") from None
         save_config(path, config)
     config["organization_id"] = config.get("organization_id") or "x"
     client = ZohoClient(config, min_interval=0)
@@ -862,7 +988,7 @@ def setup(config_path, ask=input):
     print("\nLocations. Choose where the stall sells from: a separate stall location, or your main location")
     print("if you decided to sell from it directly.")
     location_id, location_name = choose("stall location", locations)
-    config["location_id"] = location_id
+    config.update(location_id=location_id, organization_name=org_name, location_name=location_name)
     save_config(path, config)
     while True:
         text = ask("\nName (or part of the name) of the Zoho customer used for stall sales, for example walk-in: ").strip()
@@ -876,7 +1002,7 @@ def setup(config_path, ask=input):
         print("the customer, then run setup again; your Zoho sign-in is saved, so no new code is needed.")
         if ask("Search again? (y/n): ").strip().lower() == "n":
             raise SystemExit("Setup paused. Run  py server.py --zoho-setup  again when the customer exists.")
-    config["customer_id"] = customer_id
+    config.update(customer_id=customer_id, customer_name=customer_name)
     answer = ask("\nDo your Zoho item selling prices already include GST? (y/n): ").strip().lower()
     config["prices_include_gst"] = answer != "n"
     config.setdefault("payment_modes", DEFAULT_PAYMENT_MODES)

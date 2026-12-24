@@ -10,6 +10,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -150,6 +151,22 @@ class Ledger:
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
 
+    def backup(self, folder, keep=30):
+        """Copy the ledger to a dated file, once a day. Safe while the POS is in use. Returns the new file, if any."""
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"ledger-{datetime.now(INDIA).date().isoformat()}.sqlite3"
+        if target.exists():
+            return None
+        part = target.with_suffix(".part")
+        part.unlink(missing_ok=True)
+        with closing(self.connect()) as source, closing(sqlite3.connect(part)) as copy:
+            source.backup(copy)
+        part.replace(target)
+        for old in sorted(folder.glob("ledger-*.sqlite3"))[:-keep]:
+            old.unlink()
+        return target
+
     def credentials(self):
         with self.connect() as db:
             return {role: (salt, digest) for role, salt, digest in db.execute("SELECT role, salt, digest FROM credentials")}
@@ -267,14 +284,27 @@ class Ledger:
 
 
 class POSServer(ThreadingHTTPServer):
-    def __init__(self, port, ledger, zoho_sync=None):
-        super().__init__(("127.0.0.1", port), Handler)
+    def __init__(self, port, ledger, zoho_sync=None, *, host="127.0.0.1", setup_code=None, zoho_config=None):
+        super().__init__((host, port), Handler)
+        self.setup_code = setup_code
+        self.zoho_config = zoho_config
+        self.connector = zoho.ZohoConnector(zoho_config) if zoho_config else None
+        self.connecting = threading.Lock()
         self.ledger = ledger
         self.zoho = zoho_sync
         self.passwords = ledger.credentials()
         self.sessions = {}
         self.attempts = {}
         self.lock = threading.Lock()
+
+
+def back_up_daily(ledger, folder):
+    while True:
+        try:
+            ledger.backup(folder)
+        except (OSError, sqlite3.Error) as error:
+            print(f"Backup failed: {error}", flush=True)
+        time.sleep(3600)
 
 
 def clean_name(value):
@@ -361,12 +391,75 @@ class Handler(BaseHTTPRequestHandler):
         with self.server.lock:
             now = time.monotonic()
             if role == "admin":
-                secret = self.server.passwords["admin"]
+                secret = self.server.passwords.get("admin")
             self.check_password(secret, password, key, now, message=message)
             self.server.sessions = {k: v for k, v in self.server.sessions.items() if v["expires"] > now and k != old_token}
             token = secrets.token_urlsafe(32)
             self.server.sessions[token] = {"role": role, **user, "expires": now + SESSION_DURATION}
         self.reply({"role": role, **user}, cookie=self.cookie(token, SESSION_DURATION))
+
+    def needs_setup(self):
+        return bool(self.server.setup_code) and "admin" not in self.server.passwords
+
+    def first_setup(self, body):
+        """A hosted POS has no console: the owner sets the first passwords here, with the one-time setup code."""
+        if not self.needs_setup():
+            raise ClientError(409, "This POS is already set up. Sign in.")
+        code = body.get("code")
+        require(isinstance(code, str) and len(code) <= 200, "Enter the setup code.")
+        admin = clean_password(body.get("adminPassword"))
+        name, password = clean_name(body.get("cashierName")), clean_password(body.get("cashierPassword"))
+        require(len(admin) >= 8, "Use an admin password of at least 8 characters.")
+        require(admin != password, "Use a cashier password that is different from the admin password.")
+        with self.server.lock:
+            now = time.monotonic()
+            attempts = [entry for entry in self.server.attempts.get("setup", []) if entry > now - 60]
+            if len(attempts) >= 10:
+                raise ClientError(429, "Too many attempts. Try again in a minute.")
+            if not hmac.compare_digest(code.strip().encode(), self.server.setup_code.encode()):
+                self.server.attempts["setup"] = attempts + [now]
+                raise ClientError(400, "That setup code is not right.")
+            if "admin" in self.server.passwords:
+                raise ClientError(409, "This POS is already set up. Sign in.")
+            if not self.server.ledger.cashiers():
+                self.server.ledger.add_cashier(name, password)
+            self.server.passwords.update(self.server.ledger.save_passwords({"admin": admin}))
+        self.reply({})
+
+    def zoho_connection(self, body):
+        """The admin's Connect Zoho Books screen."""
+        connector = self.server.connector
+        if not connector:
+            raise ClientError(400, "Connect Zoho on the POS computer with --zoho-setup.")
+        def text(key, limit=300):
+            value = body.get(key)
+            require(isinstance(value, str) and 0 < len(value.strip()) <= limit, "Fill in every field.")
+            return value.strip()
+        step = body.get("step")
+        try:
+            if step == "sign-in":
+                return self.reply({"organizations": connector.sign_in(text("clientId"), text("clientSecret"), text("code"))})
+            if step == "reuse":
+                return self.reply({"organizations": connector.sign_in()})
+            if step == "organization":
+                return self.reply({"locations": connector.organization(text("id"))})
+            if step == "customers":
+                return self.reply({"customers": connector.customers(text("search", 100))})
+            require(step == "finish")
+            require(type(body.get("pricesIncludeGst")) is bool, "Say whether your Zoho prices include GST.")
+            config = connector.config(text("location"), text("customer"), body["pricesIncludeGst"])
+            with self.server.connecting:
+                # The old connection must be idle first, or a sale could be sent by both.
+                if self.server.zoho and not self.server.zoho.finish():
+                    raise ClientError(503, "Zoho is still busy. Try again in a minute.")
+                zoho.save_config(connector.path, config)
+                sync = zoho.ZohoSync(zoho.load_config(connector.path), self.server.ledger)
+                sync.start()
+                self.server.zoho = sync
+                connector.draft = None
+            return self.reply(connector.describe())
+        except zoho.ZohoError as error:
+            raise ClientError(502 if error.retry else 400, str(error))
 
     def end_sessions(self, keep, user_id):
         with self.server.lock:
@@ -544,7 +637,9 @@ class Handler(BaseHTTPRequestHandler):
         role = user and user["role"]
         action = self.command, url.path
         if action == ("GET", "/api/session"):
-            return self.reply(user or {"role": None})
+            return self.reply(user or {"role": None, **({"setup": True} if self.needs_setup() else {})})
+        if action == ("POST", "/api/setup"):
+            return self.first_setup(self.read_body())
         if action == ("POST", "/api/login"):
             return self.login(self.read_body(), token)
         if action == ("POST", "/api/logout"):
@@ -558,7 +653,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ClientError(401, "Sign in to continue.")
         protected = (("GET", "/api/sales"), ("POST", "/api/refunds"), ("POST", "/api/passwords"),
                      ("GET", "/api/cashiers"), ("POST", "/api/cashiers"), ("GET", "/api/zoho"), ("POST", "/api/zoho"),
-                     ("GET", "/api/transfers"), ("POST", "/api/transfers"))
+                     ("GET", "/api/transfers"), ("POST", "/api/transfers"),
+                     ("GET", "/api/zoho/connection"), ("POST", "/api/zoho/connection"))
         if action in protected and role != "admin":
             raise ClientError(403, "Admin access required.")
         if action == ("POST", "/api/passwords"):
@@ -600,6 +696,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(self.zoho_report())
         if action == ("POST", "/api/zoho"):
             return self.zoho_action(self.read_body())
+        if action == ("GET", "/api/zoho/connection"):
+            connector = self.server.connector
+            return self.reply({**(connector.describe() if connector else {"connected": bool(self.server.zoho)}), "available": bool(connector)})
+        if action == ("POST", "/api/zoho/connection"):
+            return self.zoho_connection(self.read_body())
         if action == ("GET", "/api/transfers"):
             return self.transfer_options()
         if action == ("POST", "/api/transfers"):
@@ -633,6 +734,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("--port", type=int, default=8765)
+    cli.add_argument("--host", default="127.0.0.1", help="address to listen on; use 0.0.0.0 only behind an HTTPS proxy")
+    cli.add_argument("--backup-dir", type=Path, help="keep a dated copy of the ledger here for each of the last 30 days")
     cli.add_argument("--db", type=Path, default=Path.home() / ".slowlife-pos" / "ledger.sqlite3")
     cli.add_argument("--zoho-config", type=Path, default=Path.home() / ".slowlife-pos" / "zoho.json")
     cli.add_argument("--zoho-setup", action="store_true", help="connect the POS to Zoho Books, then exit")
@@ -642,12 +745,14 @@ def main():
         return
     args.db.parent.mkdir(parents=True, exist_ok=True)
     ledger = Ledger(args.db)
-    if "admin" not in ledger.credentials():
+    # Hosted, there is no console to ask on: the owner opens the site and uses this code once.
+    setup_code = os.environ.get("POS_SETUP_CODE", "").strip()
+    if "admin" not in ledger.credentials() and not setup_code:
         admin = os.environ.get("POS_ADMIN_PASSWORD") or getpass.getpass("Set admin password: ")
         if not admin.strip():
             cli.error("Enter a nonblank admin password.")
         ledger.save_passwords({"admin": admin}, initialize=True)
-    if not ledger.cashiers():
+    if not ledger.cashiers() and not setup_code:
         name = os.environ.get("POS_CASHIER_NAME") or input("First cashier's name: ")
         cashier = os.environ.get("POS_CASHIER_PASSWORD") or getpass.getpass(f"Set password for {name.strip()}: ")
         if verify_password(cashier, ledger.credentials()["admin"]):
@@ -658,15 +763,17 @@ def main():
             cli.error(str(error))
     config = zoho.load_config(args.zoho_config)
     sync = zoho.ZohoSync(config, ledger) if config else None
-    with POSServer(args.port, ledger, sync) as server:
+    if args.backup_dir:
+        threading.Thread(target=back_up_daily, args=(ledger, args.backup_dir), daemon=True, name="backup").start()
+    with POSServer(args.port, ledger, sync, host=args.host, setup_code=setup_code, zoho_config=args.zoho_config) as server:
         if sync:
             sync.start()
             if sync.can_transfer:
                 print("This connection still uses Zoho Inventory. To use Zoho Books only, run with --zoho-setup.", flush=True)
             print(f"Connected through {zoho.APPS[config['app']][0]}. Stall stock and invoices sync in the background.", flush=True)
         else:
-            print("Zoho not connected (stock is managed in the POS). Run with --zoho-setup to connect.", flush=True)
-        print(f"Slow Life Co. POS is running at http://127.0.0.1:{args.port}", flush=True)
+            print("Zoho not connected (stock is managed in the POS). Connect it under Settings > Zoho Books.", flush=True)
+        print(f"StallMate is running at http://{args.host}:{args.port}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

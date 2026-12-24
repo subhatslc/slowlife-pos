@@ -1,0 +1,54 @@
+# StallMate. HTTPS comes from the Traefik that already runs on this server.
+name: stallmate
+services:
+  web:
+    image: node:22-bookworm
+    init: true
+    user: node
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    environment:
+      POS_REF: ${POS_REF}
+      POS_SETUP_CODE: ${POS_SETUP_CODE}
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - home:/home/node
+    command:
+      - bash
+      - -ec
+      - |
+        cd /home/node
+        mkdir -p data apps
+        app=apps/$$POS_REF
+        if [ ! -f "$$app/.ready" ]; then
+          rm -rf "$$app"
+          git init -q "$$app"
+          git -C "$$app" fetch -q --depth 1 https://github.com/subhatslc/slowlife-pos "$$POS_REF"
+          git -C "$$app" checkout -q FETCH_HEAD
+          (cd "$$app" && npm ci --ignore-scripts --no-audit --no-fund)
+          touch "$$app/.ready"
+        fi
+        exec python3 "$$app/server.py" --host 0.0.0.0 --port 8765 --db data/ledger.sqlite3 --zoho-config data/zoho.json --backup-dir data/backups
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/session', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 180s
+    networks: [n8n_default]
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=n8n_default
+      - traefik.http.routers.stallmate.rule=Host(`pos.theslowlifeco.store`)
+      - traefik.http.routers.stallmate.entrypoints=websecure
+      - traefik.http.routers.stallmate.tls=true
+      - traefik.http.routers.stallmate.tls.certresolver=mytlschallenge
+      - traefik.http.services.stallmate.loadbalancer.server.port=8765
+volumes:
+  home:
+networks:
+  n8n_default:
+    external: true

@@ -21,8 +21,7 @@
     <button data-view="sales" aria-pressed="false" data-admin hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V11M12 20V4M19 20v-6"/></svg>Admin dashboard</button>
     <button data-view="move-stock" aria-pressed="false" data-admin data-zoho data-transfers hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h14l-3-3M20 16H6l3 3"/></svg>Move stock</button>
     <button data-view="zoho-sync" aria-pressed="false" data-admin data-zoho hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12a7 7 0 0 1 12-5l2 2M19 5v4h-4M19 12a7 7 0 0 1-12 5l-2-2M5 19v-4h4"/></svg>Zoho sync</button>
-    <button data-view="cashiers" aria-pressed="false" data-admin hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4.5 20a7.5 7.5 0 0 1 15 0"/></svg>Cashiers</button>
-    <button data-view="password-settings" aria-pressed="false" data-admin hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 11V8a5 5 0 0 1 10 0v3M5 11h14v9H5z"/></svg>Admin password</button>
+    <button data-view="settings" aria-pressed="false" data-admin hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>Settings</button>
   </nav>
   <div id="menu-backdrop" hidden></div>
 <main>
@@ -39,7 +38,17 @@
       <path fill="#12362a" d="M0 448q200-18 400 0v32H0z"/>
     </svg>
     <div class="login-form">
-    <h2>Sign in to StallMate</h2>
+    <form id="setup-form" class="fields" hidden>
+      <h2>Set up StallMate</h2>
+      <p>Choose your admin password and add your first cashier. You only do this once.</p>
+      <label>Setup code<input name="code" autocomplete="off" required></label>
+      <label>New admin password (at least 8 characters)<input name="adminPassword" type="password" autocomplete="new-password" minlength="8" maxlength="200" required></label>
+      <label>Admin password again<input name="adminAgain" type="password" autocomplete="new-password" required></label>
+      <label>First cashier's name<input name="cashierName" autocomplete="off" maxlength="40" required></label>
+      <label>Cashier's password<input name="cashierPassword" type="password" autocomplete="new-password" maxlength="200" required></label>
+      <button type="submit" class="primary">Finish setup</button>
+    </form>
+    <h2 id="login-title">Sign in to StallMate</h2>
     <form id="login-form" class="fields">
       <label>Role<select name="role"><option value="cashier">Cashier</option><option value="admin">Admin</option></select></label>
       <label id="login-name">Your name<input name="name" autocomplete="username" maxlength="40" required></label>
@@ -141,7 +150,8 @@
     <h3>Transactions</h3>
     <div id="history"></div>
   </section>
-  <section id="password-settings" class="panel settings" aria-labelledby="password-settings-title" hidden>
+  <section id="password-settings" class="panel settings" data-parent="settings" aria-labelledby="password-settings-title" hidden>
+    <button type="button" class="back" data-open="settings">‹ Settings</button>
     <h2 id="password-settings-title">Admin password</h2>
     <p>Cashier passwords are managed under <strong>Cashiers</strong>.</p>
     <form id="password-form" class="fields">
@@ -152,7 +162,48 @@
     </form>
     <p id="password-result" role="status"></p>
   </section>
-  <section id="cashiers" hidden>
+  <section id="settings" hidden>
+    <h2>Settings</h2>
+    <div class="banners">
+      <button type="button" class="banner" data-open="zoho-connect"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 0 6 .5l3-3a4 4 0 0 0-5.7-5.7l-1.2 1.2M14 10a4 4 0 0 0-6-.5l-3 3a4 4 0 0 0 5.7 5.7l1.2-1.2"/></svg><span><strong>Zoho Books</strong><small id="zoho-banner">Stock and invoices</small></span><i aria-hidden="true">›</i></button>
+      <button type="button" class="banner" data-open="cashiers"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4.5 20a7.5 7.5 0 0 1 15 0"/></svg><span><strong>Cashiers</strong><small>Add cashiers, reset passwords, turn accounts off</small></span><i aria-hidden="true">›</i></button>
+      <button type="button" class="banner" data-open="password-settings"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 11V8a5 5 0 0 1 10 0v3M5 11h14v9H5z"/></svg><span><strong>Admin password</strong><small>Change your own password</small></span><i aria-hidden="true">›</i></button>
+    </div>
+  </section>
+  <section id="zoho-connect" class="panel settings" data-parent="settings" hidden>
+    <button type="button" class="back" data-open="settings">‹ Settings</button>
+    <h2>Zoho Books</h2>
+    <div id="connect-status" class="fields"><p id="connect-summary"></p><div class="controls"><button type="button" class="primary" id="connect-start">Connect Zoho Books</button><button type="button" id="connect-reuse" hidden>Change location or customer</button></div></div>
+    <form id="connect-sign-in" class="fields" hidden>
+      <h3>Step 1 of 4: Sign in with a code from Zoho</h3>
+      <ol><li>Open <a href="https://api-console.zoho.in" target="_blank" rel="noopener noreferrer">api-console.zoho.in</a> and choose Add Client, Self Client, Create.</li><li>Copy the Client ID and Client Secret into the boxes below.</li><li>On the Generate Code tab, paste this scope: <code id="connect-scope">ZohoBooks.fullaccess.all</code> <button type="button" id="copy-scope">Copy</button></li><li>Choose 10 minutes, type any description, press Create and paste the code below.</li></ol>
+      <label>Client ID<input name="clientId" autocomplete="off" spellcheck="false" required></label>
+      <label>Client Secret<input name="clientSecret" type="password" autocomplete="off" required></label>
+      <label>Generated code<input name="code" type="password" autocomplete="off" required></label>
+      <div class="controls"><button type="submit" class="primary">Continue</button></div>
+    </form>
+    <form id="connect-organization" class="fields" hidden>
+      <h3>Step 2 of 4: Choose your organisation</h3>
+      <label>Organisation<select name="id" required></select></label>
+      <div class="controls"><button type="submit" class="primary">Continue</button></div>
+    </form>
+    <form id="connect-location" class="fields" hidden>
+      <h3>Step 3 of 4: Choose where the stall sells from</h3>
+      <label>Location<select name="id" required></select></label>
+      <div class="controls"><button type="submit" class="primary">Continue</button></div>
+    </form>
+    <form id="connect-customer" class="fields" hidden>
+      <h3>Step 4 of 4: Choose the customer and prices</h3>
+      <label>Find the customer for stall sales<input name="search" type="search" value="Counter Sales" autocomplete="off"></label>
+      <div class="controls"><button type="button" id="find-customer">Find</button></div>
+      <label>Customer<select name="customer" required></select></label>
+      <fieldset class="choice"><legend>Do the selling prices in Zoho already include GST?</legend><label><input type="radio" name="gst" value="yes" required> Yes, GST is included</label><label><input type="radio" name="gst" value="no"> No, add GST on top</label></fieldset>
+      <div class="controls"><button type="submit" class="primary">Connect</button></div>
+    </form>
+    <p id="connect-error" role="alert"></p>
+  </section>
+  <section id="cashiers" data-parent="settings" hidden>
+    <button type="button" class="back" data-open="settings">‹ Settings</button>
     <h2>Cashiers</h2>
     <p>Each cashier signs in with their own name and password. Every sale is recorded under the cashier who rang it up.</p>
     <form id="add-cashier" class="panel fields">

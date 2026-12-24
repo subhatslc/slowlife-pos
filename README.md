@@ -1,4 +1,4 @@
-# The Slow Life Co. Stall POS
+# StallMate — The Slow Life Co.
 
 First milestone for a private POS. Start with a single device and sample data.
 
@@ -64,7 +64,22 @@ Deployment on Hostinger and live Zoho syncing require additional setup. Use
 sample data and keep the ledger file and passwords private.
 
 Run the billing and scanner checks with `npm test`, and the server and Zoho
-checks with `py -m unittest test_server test_zoho test_transfers test_search test_prefix` on Windows.
+checks with `py -m unittest test_server test_zoho test_transfers test_search test_prefix test_hosting` on Windows.
+
+## Host it on a server
+
+`deploy/compose.yml` runs StallMate on a server with Docker behind a Traefik HTTPS proxy. Set `POS_REF` to the
+commit to run and `POS_SETUP_CODE` to a random code. The first visitor with that code sets the admin password and
+the first cashier; it does nothing afterwards. The ledger, Zoho settings and backups are in the `home` volume under
+`data/`, which survives updates. To update, change `POS_REF` and deploy again.
+
+`--backup-dir` keeps a dated copy of the ledger for each of the last 30 days, on the same disk. Keep copies
+elsewhere too. Listen on `--host 0.0.0.0` only behind an HTTPS proxy.
+
+## Settings
+
+Admins open **Settings** for **Zoho Books** (connect, or change the location or customer), **Cashiers** and
+**Admin password**. The Zoho screen does the same as `--zoho-setup` below, without a console.
 
 ## Connect Zoho Books (optional)
 

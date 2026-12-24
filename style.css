@@ -151,6 +151,19 @@ tbody tr:last-child td{border-bottom:0}
 #manual-stock,#zoho-stock,#transfer-form{display:grid;gap:var(--gap)}
 .inactive strong{opacity:.6}
 .settings{max-width:32rem}
+.banners{display:grid;gap:.75rem;max-width:40rem}
+.banner{justify-content:flex-start;gap:1rem;padding:1.1rem 1.25rem;border-radius:var(--radius);text-align:left;white-space:normal}
+.banner .icon{width:1.6rem;height:1.6rem;color:var(--leaf)}
+.banner span{flex:1}
+.banner strong,.banner small{display:block}
+.banner small{font-weight:400;overflow-wrap:anywhere}
+.banner i{font-style:normal;font-size:1.5rem;color:var(--muted)}
+.back{justify-self:start;border-color:transparent;padding-inline:.5rem;color:var(--leaf);background:transparent}
+#zoho-connect ol{margin:0;padding-left:1.25rem;display:grid;gap:.6rem;font-size:.92rem}
+#zoho-connect a{color:var(--leaf);font-weight:500}
+#zoho-connect code{padding:.1rem .4rem;border-radius:6px;background:var(--ground);overflow-wrap:anywhere}
+#connect-error{color:var(--alert)}
+#connect-error:empty{display:none}
 .choice{display:flex;flex-wrap:wrap;gap:.5rem 1.5rem;margin:0;padding:0;border:0}
 .choice legend{padding:0;margin-bottom:.4rem;font-weight:500}
 .choice label{display:flex;align-items:center;gap:.6rem;min-height:var(--control)}

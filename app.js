@@ -52,10 +52,11 @@ async function api(path, body) {
 function selectView(view) {
   byId('password-form').reset();
   byId('password-result').textContent = '';
-  for (const tab of document.querySelectorAll('nav button')) {
-    tab.setAttribute('aria-pressed', String(tab.dataset.view === view));
-    byId(tab.dataset.view).hidden = tab.dataset.view !== view;
-  }
+  // Pages opened from a Settings banner keep Settings marked in the menu.
+  const menu = byId(view).dataset.parent ?? view;
+  for (const tab of document.querySelectorAll('nav button')) tab.setAttribute('aria-pressed', String(tab.dataset.view === menu));
+  for (const section of document.querySelectorAll('#register > section')) section.hidden = section.id !== view;
+  if (view !== 'zoho-connect') showConnectStep('status');
 }
 
 function clearDashboard() {
@@ -661,16 +662,22 @@ document.addEventListener('keydown', event => {
 
 for (const tab of document.querySelectorAll('nav button')) {
   tab.addEventListener('click', () => run(async () => {
-    setMenu(false);
-    const view = tab.dataset.view;
     if (tab.hasAttribute('data-admin') && role !== 'admin') return;
-    selectView(view);
-    if (view === 'sales') await loadDashboard();
-    else clearDashboard();
-    if (view === 'cashiers') await loadCashiers();
-    if (view === 'zoho-sync') await loadZoho();
-    if (view === 'move-stock') await loadTransfers();
+    await openView(tab.dataset.view);
   }));
+}
+async function openView(view) {
+  setMenu(false);
+  selectView(view);
+  if (view === 'sales') await loadDashboard();
+  else clearDashboard();
+  if (view === 'cashiers') await loadCashiers();
+  if (view === 'zoho-sync') await loadZoho();
+  if (view === 'move-stock') await loadTransfers();
+  if (view === 'settings' || view === 'zoho-connect') await loadConnection();
+}
+for (const link of document.querySelectorAll('[data-open]')) {
+  link.addEventListener('click', () => run(async () => { if (role === 'admin') await openView(link.dataset.open); }));
 }
 
 byId('login-form').addEventListener('submit', event => {
@@ -968,6 +975,125 @@ byId('add-cashier').addEventListener('submit', event => {
     await loadCashiers();
   });
 });
+// ---- First-time setup of a hosted POS ----
+function showSetup(needed) {
+  byId('setup-form').hidden = !needed;
+  byId('login-title').hidden = byId('login-form').hidden = needed;
+}
+byId('setup-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  run(async () => {
+    const { code, adminPassword, adminAgain, cashierName, cashierPassword } = form.elements;
+    if (adminPassword.value !== adminAgain.value) throw new Error('The admin passwords do not match.');
+    await api('setup', { code: code.value, adminPassword: adminPassword.value, cashierName: cashierName.value, cashierPassword: cashierPassword.value });
+    form.reset();
+    showSetup(false);
+    byId('login-form').elements.role.value = 'admin';
+    toggleLoginName();
+    byId('notice').textContent = 'StallMate is set up. Sign in with your new admin password.';
+  });
+});
+
+// ---- Connect Zoho Books (admin) ----
+const connectSteps = ['status', 'sign-in', 'organization', 'location', 'customer'];
+function showConnectStep(step) {
+  for (const name of connectSteps) byId('connect-' + name).hidden = name !== step;
+  byId('connect-error').textContent = '';
+  if (step === 'status') for (const name of connectSteps.slice(1)) byId('connect-' + name).reset();
+}
+async function loadConnection() {
+  const connection = await api('zoho/connection');
+  const place = [connection.organization, connection.location, connection.customer].filter(Boolean).join(' · ');
+  byId('zoho-banner').textContent = connection.connected ? 'Connected' + (place ? ': ' + place : '') : 'Not connected. Tap to connect.';
+  byId('connect-summary').textContent = connection.connected
+    ? 'Connected to ' + connection.organization + '. Stock comes from ' + connection.location + ' and sales go to ' + connection.customer + '. Prices in Zoho ' + (connection.pricesIncludeGst ? 'include GST.' : 'are without GST.')
+    : 'Not connected. Connect to bring in products, prices and stock, and to turn each sale into a paid invoice.';
+  byId('connect-start').hidden = !connection.available;
+  byId('connect-start').textContent = connection.connected ? 'Connect again with a new code' : 'Connect Zoho Books';
+  byId('connect-start').classList.toggle('primary', !connection.connected);
+  byId('connect-reuse').hidden = !connection.available || !connection.canReuse;
+}
+function fillSelect(select, options, label) {
+  select.replaceChildren(...(options.length === 1 ? [] : [new Option(options.length ? 'Choose…' : label, '')]), ...options.map(item => new Option(item.name, item.id)));
+}
+// Zoho answers slowly at times: hold the buttons and show problems beside the step, not only at the top.
+async function connectAction(action) {
+  const buttons = [...byId('zoho-connect').querySelectorAll('button')];
+  byId('connect-error').textContent = '';
+  for (const item of buttons) item.disabled = true;
+  try {
+    await action();
+  } catch (error) {
+    if (error.status === 401 || error.status === 403) setRole(null);
+    byId('connect-error').textContent = error.message;
+  } finally {
+    for (const item of buttons) item.disabled = false;
+  }
+}
+const connectApi = body => api('zoho/connection', body);
+function showOrganizations(result) {
+  if (!result.organizations.length) throw new Error('This Zoho user has no Zoho Books organisation.');
+  fillSelect(byId('connect-organization').elements.id, result.organizations);
+  showConnectStep('organization');
+}
+async function findCustomer() {
+  const form = byId('connect-customer');
+  const search = form.elements.search.value.trim();
+  if (!search) throw new Error('Type part of the customer name.');
+  const { customers } = await connectApi({ step: 'customers', search });
+  fillSelect(form.elements.customer, customers, 'No customer found');
+}
+byId('connect-start').addEventListener('click', () => showConnectStep('sign-in'));
+byId('connect-reuse').addEventListener('click', () => connectAction(async () => showOrganizations(await connectApi({ step: 'reuse' }))));
+byId('copy-scope').addEventListener('click', () => run(async () => {
+  await navigator.clipboard.writeText(byId('connect-scope').textContent);
+  byId('notice').textContent = 'Scope copied.';
+}));
+byId('find-customer').addEventListener('click', () => connectAction(findCustomer));
+byId('connect-customer').elements.search.addEventListener('keydown', event => {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  void connectAction(findCustomer);
+});
+byId('connect-sign-in').addEventListener('submit', event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  void connectAction(async () => {
+    const { clientId, clientSecret, code } = form.elements;
+    const result = await connectApi({ step: 'sign-in', clientId: clientId.value, clientSecret: clientSecret.value, code: code.value });
+    form.reset();
+    showOrganizations(result);
+  });
+});
+byId('connect-organization').addEventListener('submit', event => {
+  event.preventDefault();
+  const id = event.currentTarget.elements.id.value;
+  void connectAction(async () => {
+    const { locations } = await connectApi({ step: 'organization', id });
+    fillSelect(byId('connect-location').elements.id, locations, 'No active location');
+    showConnectStep('location');
+  });
+});
+byId('connect-location').addEventListener('submit', event => {
+  event.preventDefault();
+  void connectAction(async () => {
+    showConnectStep('customer');
+    await findCustomer();
+  });
+});
+byId('connect-customer').addEventListener('submit', event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  void connectAction(async () => {
+    await connectApi({ step: 'finish', location: byId('connect-location').elements.id.value, customer: form.elements.customer.value, pricesIncludeGst: form.elements.gst.value === 'yes' });
+    showConnectStep('status');
+    byId('notice').textContent = 'Zoho Books is connected. The first stock read can take a few minutes.';
+    await loadConnection();
+    await syncRegister();
+  });
+});
+
 // ---- Move stock (admin, Zoho only) ----
 let transferOptions;
 let transferId = crypto.randomUUID();
@@ -1143,5 +1269,6 @@ await run(async () => {
   await refresh();
   const session = await api('session');
   setRole(session);
+  showSetup(!!session.setup);
   void syncRegister();
 });
