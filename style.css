@@ -40,7 +40,7 @@ input[type=checkbox],input[type=radio]{width:1.15rem;height:1.15rem;margin:0;acc
 
 /* Header and sidebar */
 header{position:sticky;top:0;z-index:15;height:var(--header);padding:0 1.25rem;display:flex;align-items:center;gap:1rem;background:var(--leaf);color:#fff}
-.title{margin-right:auto;display:flex;align-items:baseline;gap:.75rem;white-space:nowrap}
+.title{margin-right:auto;display:grid;gap:0;line-height:1.25;white-space:nowrap}
 h1{font-size:1.2rem}
 .title p{color:#c5dccb;font-size:.92rem}
 .status{display:flex;align-items:center;gap:1rem;font-size:.88rem;white-space:nowrap}

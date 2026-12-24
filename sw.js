@@ -1,4 +1,4 @@
-const cacheName = 'slowlife-pos-v16';
+const cacheName = 'slowlife-pos-v17';
 const assets = ['./', './index.html', './style.css', './app.js', './store.js', './register.js', './scanner.js', './label.js',
   './fonts/poppins-400.woff2', './fonts/poppins-500.woff2', './fonts/poppins-600.woff2'];
 const decoder = './node_modules/@zxing/library/umd/index.min.js';
